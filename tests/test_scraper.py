@@ -2,7 +2,7 @@
 import json
 import unittest
 
-from fbbot.scraper import extract_posts, parse_blob
+from fbbot.scraper import extract_posts, parse_blob, should_stop_scrolling
 
 STORY = {
     "__typename": "Story",
@@ -42,6 +42,22 @@ class ExtractTest(unittest.TestCase):
     def test_permalink_urls_and_missing_post_id(self):
         story = {"__typename": "Story", "url": "https://www.facebook.com/groups/123/permalink/555/"}
         self.assertIn("555", extract_posts(story))
+
+    def test_extracts_permalink_url_field(self):
+        story = {
+            "__typename": "Story",
+            "post_id": "777",
+            "permalink_url": "https://www.facebook.com/groups/123/posts/777/?ref=share",
+            "creation_time": 1796202949,
+            "actors": [{"__typename": "User", "id": "88", "name": "Ali"}],
+            "message": {"text": "Best metro pass in Dubai?"},
+        }
+        posts = extract_posts(story)
+        self.assertIn("777", posts)
+        self.assertEqual(posts["777"]["url"], "https://www.facebook.com/groups/123/posts/777/")
+        self.assertEqual(posts["777"]["author_name"], "Ali")
+        self.assertEqual(posts["777"]["text"], "Best metro pass in Dubai?")
+        self.assertEqual(posts["777"]["created_at"], 1796202949)
 
     def test_shared_post_does_not_borrow_attached_story_fields(self):
         story = {
@@ -93,6 +109,17 @@ class ExtractTest(unittest.TestCase):
             {"author": "Sana", "text": "Agreed", "is_reply": True},
             {"author": "Omar", "text": "Or Johar Town", "is_reply": False},
         ])
+
+    def test_should_stop_scrolling(self):
+        known = {"1", "2", "3", "4"}
+        # Still finding new posts -> keep scrolling
+        self.assertFalse(should_stop_scrolling(["1", "99"], known, 3, 3, 0))
+        # All seen in batch, but haven't hit threshold yet -> keep scrolling
+        self.assertFalse(should_stop_scrolling(["1", "2"], known, 2, 3, 0))
+        # All seen in batch AND threshold reached -> stop early
+        self.assertTrue(should_stop_scrolling(["2", "3"], known, 3, 3, 0))
+        # Two empty scroll cycles -> stop early
+        self.assertTrue(should_stop_scrolling([], known, 0, 3, 2))
 
 
 if __name__ == "__main__":

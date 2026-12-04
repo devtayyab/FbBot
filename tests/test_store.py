@@ -1,6 +1,7 @@
-"""Unit tests for Store multi-agent coordination."""
+"""Unit tests for Store multi-agent coordination and parallel claiming."""
 import pathlib
 import tempfile
+import threading
 import unittest
 
 from fbbot.store import Store
@@ -137,6 +138,52 @@ class StoreMultiAgentTest(unittest.TestCase):
         self.store.add_post(post, "g", "new")
         self.assertEqual(self.store.discard_unfinished(), 1)
         self.assertFalse(self.store.has_post("p303"))
+
+    def test_claim_post_is_atomic_and_known_ids(self):
+        post = {"post_id": "p400", "url": "https://fb.com/groups/g/posts/400", "text": "hi", "author_id": "auth1"}
+        claimed1, first1 = self.store.claim_post(post, "g", "new")
+        claimed2, first2 = self.store.claim_post(post, "g", "new")
+        self.assertTrue(claimed1)
+        self.assertTrue(first1)
+        self.assertFalse(claimed2)
+        self.assertFalse(first2)
+        self.assertIn("p400", self.store.known_post_ids())
+        row = self.store.db.execute("SELECT post_count FROM authors WHERE author_id = 'auth1'").fetchone()
+        self.assertEqual(row["post_count"], 1)
+
+    def test_parallel_threads_claiming_posts_in_wal_mode(self):
+        errors: list[Exception] = []
+        wins: list[int] = []
+        lock = threading.Lock()
+
+        def worker(worker_idx: int):
+            try:
+                with Store(self.db_path) as s:
+                    local_wins = 0
+                    for i in range(25):
+                        pid = f"shared_{i}"
+                        claimed, _ = s.claim_post(
+                            {"post_id": pid, "url": f"https://fb.com/g/posts/{pid}", "text": "q", "author_id": f"u_{i % 5}"},
+                            "https://fb.com/g",
+                            "new",
+                        )
+                        if claimed:
+                            local_wins += 1
+                    with lock:
+                        wins.append(local_wins)
+            except Exception as exc:
+                with lock:
+                    errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        self.assertEqual(errors, [])
+        self.assertEqual(sum(wins), 25)
+        self.assertEqual(len(self.store.known_post_ids()), 25)
 
 
 if __name__ == "__main__":

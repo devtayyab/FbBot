@@ -108,9 +108,11 @@ python bot.py login --agent agent_2   # Log in to Account 2
 ```
 
 ### Scan & Coordinate Actions
-Scans target groups, rotates primary drafting across agents, and coordinates better comments / Likes+Replies:
+Scans target groups (automatically sharded evenly across agents), uses early-stop scrolling when already-seen posts appear, and runs peer checks across teammates:
 ```bash
-python bot.py scan
+python bot.py scan                  # scan all sharded groups across agents
+python bot.py scan --workers 4      # run 4 agent browsers in parallel (for 100+ groups)
+python bot.py scan --agent agent_1  # scan only agent_1's shard
 ```
 
 ### Review Queue
@@ -120,12 +122,20 @@ python bot.py review
 ```
 
 ### Post Approved Actions
-Executes comments, likes, and replies whose scheduled time has arrived:
+Executes comments, likes, and replies whose scheduled time has arrived (parallel per agent):
 ```bash
-python bot.py post               # Process due actions across all agents
-python bot.py post --agent agent_1 # Process actions for specific agent
-python bot.py post --dry-run     # Test without typing or clicking
+python bot.py post                  # execute due actions across all agents in parallel
+python bot.py post --workers 4      # run up to 4 agent browsers simultaneously
+python bot.py post --agent agent_1  # process actions for specific agent
+python bot.py post --dry-run        # test without typing or clicking
 ```
+
+### Scaling to 100+ Groups
+1. Put all group URLs in `groups.txt` (see [groups.example.txt](file:///E:/ebizz/fbagent/groups.example.txt)) and set `groups_file: groups.txt` in `config.yaml`.
+2. Define 4–6 agents under `agents:` — with `shard_groups: true` (default), 100+ groups split automatically (~20 groups per agent) so no single Facebook account hits rate limits.
+3. Optional: assign per-agent `proxy: "http://user:pass@host:port"` to keep accounts on separate residential IPs.
+4. Set `scan.max_parallel_agents` / `post.max_parallel_agents` (or `--workers N`) based on RAM (~2–4 workers for 8–16 GB RAM).
+5. Use a fast LLM (`qwen-plus`, `gpt-4o-mini`, or GPU-backed Ollama) so 100+ groups finish quickly.
 
 ### Run Full Cycle or Hourly Loop
 ```bash

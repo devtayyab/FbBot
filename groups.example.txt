@@ -1,0 +1,5 @@
+# Put your 100+ Facebook group URLs here (one per line).
+# Blank lines and lines starting with # are ignored.
+# Point `groups_file: groups.txt` in config.yaml to use this file.
+
+https://www.facebook.com/groups/YOUR_GROUP_ID_OR_NAME

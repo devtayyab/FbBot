@@ -135,7 +135,7 @@ def extract_posts(payload) -> dict[str, dict]:
     for d in _walk(payload):
         if d.get("__typename") != "Story":
             continue
-        url = d.get("url") or d.get("wwwURL")
+        url = d.get("url") or d.get("wwwURL") or d.get("permalink_url")
         if not isinstance(url, str):
             continue
         match = POST_URL_RE.search(url)
@@ -175,38 +175,96 @@ def _newest_first(group_url: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), ""))
 
 
-def scrape_group(ctx: BrowserContext, group_url: str, scrolls: int, debug: bool = False) -> list[dict]:
-    """Open the group sorted by new posts, scroll, and return the posts found."""
+def _ingest_payloads(payloads: list, posts: dict[str, dict]) -> list[str]:
+    """Extract posts from payloads into `posts` and return the list of post_ids touched."""
+    touched: list[str] = []
+    for payload in payloads:
+        for pid, record in extract_posts(payload).items():
+            _merge_into(posts, record)
+            touched.append(pid)
+    return touched
+
+
+def should_stop_scrolling(
+    batch_ids: list[str],
+    known_ids: set[str] | None,
+    known_seen_total: int,
+    stop_after_seen: int,
+    empty_scrolls: int,
+) -> bool:
+    """Stop scrolling early when feed hits previously seen posts or stops loading."""
+    if empty_scrolls >= 2:
+        return True
+    if not known_ids or stop_after_seen <= 0 or not batch_ids:
+        return False
+    has_unseen = any(pid not in known_ids for pid in batch_ids)
+    return (not has_unseen) and (known_seen_total >= stop_after_seen)
+
+
+def scrape_group(
+    ctx: BrowserContext,
+    group_url: str,
+    scrolls: int,
+    debug: bool = False,
+    known_ids: set[str] | None = None,
+    stop_after_seen: int = 3,
+    agent_id: str | None = None,
+) -> list[dict]:
+    """Open the group sorted by new posts, scroll (with early stop on seen posts), and return posts."""
     page = ctx.new_page()
-    responses = []
+    responses: list = []
     page.on("response", lambda r: responses.append(r) if "/api/graphql" in r.url else None)
     try:
         page.goto(_newest_first(group_url), wait_until="domcontentloaded", timeout=60_000)
         page.wait_for_timeout(5_000)
-        ensure_logged_in(page)
+        ensure_logged_in(page, agent_id=agent_id)
 
-        payloads: list = []
+        # Share links (/share/g/...) redirect to /groups/<id>/ and often drop query params.
+        if "/groups/" in page.url and "sorting_setting=CHRONOLOGICAL" not in page.url:
+            responses.clear()
+            page.goto(_newest_first(page.url), wait_until="domcontentloaded", timeout=60_000)
+            page.wait_for_timeout(5_000)
+            ensure_logged_in(page, agent_id=agent_id)
+
+        posts: dict[str, dict] = {}
+        raw_bodies: list[str] = []
+        seen_known_ids: set[str] = set()
+
+        initial_payloads: list = []
         for blob in page.locator('script[type="application/json"]').all_text_contents():
             if '"Story"' in blob:
-                payloads.extend(parse_blob(blob))
+                initial_payloads.extend(parse_blob(blob))
+        initial_ids = _ingest_payloads(initial_payloads, posts)
+        if known_ids:
+            seen_known_ids.update(pid for pid in initial_ids if pid in known_ids)
 
+        resp_idx = 0
+        empty_scrolls = 0
         for _ in range(scrolls):
             page.mouse.wheel(0, 2_500)
             page.wait_for_timeout(random.randint(1_500, 3_000))  # give the feed time to load
 
-        raw_bodies = []
-        for response in responses:
-            try:
-                body = response.text()
-            except Exception:  # body already discarded by the browser
-                continue
-            raw_bodies.append(body)
-            payloads.extend(parse_blob(body))
+            batch_payloads: list = []
+            while resp_idx < len(responses):
+                response = responses[resp_idx]
+                resp_idx += 1
+                try:
+                    body = response.text()
+                except Exception:  # body already discarded by the browser
+                    continue
+                raw_bodies.append(body)
+                batch_payloads.extend(parse_blob(body))
 
-        posts: dict[str, dict] = {}
-        for payload in payloads:
-            for record in extract_posts(payload).values():
-                _merge_into(posts, record)
+            batch_ids = _ingest_payloads(batch_payloads, posts)
+            if not batch_ids:
+                empty_scrolls += 1
+            else:
+                empty_scrolls = 0
+            if known_ids:
+                seen_known_ids.update(pid for pid in batch_ids if pid in known_ids)
+
+            if should_stop_scrolling(batch_ids, known_ids, len(seen_known_ids), stop_after_seen, empty_scrolls):
+                break
 
         if debug or not posts:
             _dump_debug(group_url, page.content(), raw_bodies, posts)

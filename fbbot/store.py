@@ -82,9 +82,12 @@ def _now() -> str:
 
 
 class Store:
-    def __init__(self, path=DB_PATH):
-        self.db = sqlite3.connect(path)
+    def __init__(self, path=DB_PATH, timeout: float = 30.0):
+        self.db = sqlite3.connect(path, timeout=timeout, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA busy_timeout = 30000")
+        self.db.execute("PRAGMA journal_mode = WAL")
+        self.db.execute("PRAGMA synchronous = NORMAL")
         self.db.executescript(SCHEMA)
         self._migrate()
 
@@ -132,38 +135,55 @@ class Store:
         row = self.db.execute("SELECT COUNT(*) FROM posts").fetchone()
         return row[0] if row else 0
 
+    def known_post_ids(self) -> set[str]:
+        """Return all post_ids already recorded in the database."""
+        return {row[0] for row in self.db.execute("SELECT post_id FROM posts")}
+
+    def claim_post(
+        self, post: dict, group_url: str, status: str, error: str | None = None, baseline: bool = False
+    ) -> tuple[bool, bool]:
+        """Atomically insert a newly seen post. Returns (claimed, first_time_poster).
+
+        Safe across parallel multi-agent scanners: only the first agent to claim a post_id
+        gets claimed=True.
+        """
+        existing_json = json.dumps(post["comments"], ensure_ascii=False) if post.get("comments") else None
+        author_id = post.get("author_id")
+        cur = self.db.execute(
+            """INSERT OR IGNORE INTO posts (post_id, group_url, url, author_id, author_name, text, created_at,
+                                            first_seen, first_time_poster, status, existing_comments, error)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)""",
+            (
+                post["post_id"], group_url, post["url"], author_id, post.get("author_name"),
+                post.get("text"), post.get("created_at"), _now(), status, existing_json, error,
+            ),
+        )
+        if cur.rowcount == 0:
+            self.db.commit()
+            return False, False
+
+        first_time = False
+        if author_id:
+            self.db.execute(
+                """INSERT INTO authors (author_id, name, first_seen, post_count)
+                   VALUES (?, ?, ?, 1)
+                   ON CONFLICT(author_id) DO UPDATE SET post_count = post_count + 1""",
+                (author_id, post.get("author_name"), _now()),
+            )
+            row = self.db.execute("SELECT post_count FROM authors WHERE author_id = ?", (author_id,)).fetchone()
+            if row and row["post_count"] == 1 and not baseline:
+                first_time = True
+                self.db.execute(
+                    "UPDATE posts SET first_time_poster = 1 WHERE post_id = ?", (post["post_id"],)
+                )
+        self.db.commit()
+        return True, first_time
+
     def add_post(
         self, post: dict, group_url: str, status: str, error: str | None = None, baseline: bool = False
     ) -> bool:
-        """Insert a newly seen post. Returns True if the author was never seen before.
-
-        On the baseline (first) scan every author is unknown, so nobody is flagged:
-        "first-time poster" means the first post since the bot started watching.
-        """
-        first_time = False
-        author_id = post.get("author_id")
-        if author_id:
-            row = self.db.execute("SELECT post_count FROM authors WHERE author_id = ?", (author_id,)).fetchone()
-            if row is None:
-                first_time = not baseline
-                self.db.execute(
-                    "INSERT INTO authors (author_id, name, first_seen, post_count) VALUES (?, ?, ?, 1)",
-                    (author_id, post.get("author_name"), _now()),
-                )
-            else:
-                self.db.execute("UPDATE authors SET post_count = post_count + 1 WHERE author_id = ?", (author_id,))
-
-        existing_json = json.dumps(post["comments"], ensure_ascii=False) if post.get("comments") else None
-        self.db.execute(
-            """INSERT INTO posts (post_id, group_url, url, author_id, author_name, text, created_at,
-                                  first_seen, first_time_poster, status, existing_comments, error)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                post["post_id"], group_url, post["url"], author_id, post.get("author_name"),
-                post.get("text"), post.get("created_at"), _now(), int(first_time), status, existing_json, error,
-            ),
-        )
-        self.db.commit()
+        """Insert a newly seen post. Returns True if the author was never seen before."""
+        _, first_time = self.claim_post(post, group_url, status, error=error, baseline=baseline)
         return first_time
 
     def save_existing_comments(self, post_id: str, comments: list[dict]) -> None:

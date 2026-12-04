@@ -1,26 +1,31 @@
 # Copy to config.yaml and fill in.
 #
-# You can run this bot in two modes:
+# Modes:
 # 1. Single Agent (simple default)
-# 2. Multi-Agent (several accounts share the posts; a second agent speaks only with a more accurate answer)
+# 2. Multi-Agent Swarm (100+ groups automatically sharded across agents, parallel execution,
+#    per-agent proxies, and peer accuracy verification)
 
-# Facebook groups to watch: the full group URL from your browser
+# Facebook groups to watch: inline list OR `groups_file` for 100+ URLs (one per line)
 groups:
   - https://www.facebook.com/groups/YOUR_GROUP_ID_OR_NAME
+# groups_file: groups.txt
 
 # Destination (the place visitors are coming to)
-destination: "Lahore, Pakistan"
+destination: "Dubai, UAE"
 
 # Global scan settings
 scan:
-  scrolls: 8               # how far down the "New posts" feed to load each run
+  scrolls: 5               # max scrolls per group feed
+  stop_after_seen: 3       # early-stop scrolling once 3 known posts appear with no new ones
   max_post_age_hours: 48   # never reply to posts older than this
   headless: false          # false = visible browser; true = background
+  shard_groups: true       # split global groups evenly across agents (prevents 1 ID opening 100+ groups)
+  max_parallel_agents: 2   # concurrent browser windows during scan (set 1 for sequential, 3-5 for 16GB+ RAM)
 
 # Shared LLM settings (default for all agents, can be overridden per agent)
 llm:
   provider: qwen           # qwen | claude
-  model: qwen-plus
+  model: qwen-plus         # for 100+ groups, cloud API (qwen-plus / gpt-4o-mini) or GPU Ollama is strongly recommended
   base_url: https://dashscope-intl.aliyuncs.com/compatible-mode/v1
   api_key_env: DASHSCOPE_API_KEY
   extra_body:
@@ -30,6 +35,7 @@ llm:
 # Single-agent default persona & settings (used if 'agents' section below is omitted)
 persona: "a friendly local who has lived here for years and likes helping visitors"
 browser_channel: chrome
+proxy: ""                  # optional default proxy e.g. http://user:pass@host:port
 post:
   auto_post: false
   auto_post_min_confidence: high   # high | medium | low
@@ -37,23 +43,26 @@ post:
   max_per_day: 15
   min_delay_seconds: 90
   max_delay_seconds: 240
+  max_parallel_agents: 2   # concurrent browser windows during post
   comment_box_labels: []
 
 # ----------------------------------------------------------------------------
-# Multi-Agent Swarm Configuration (Optional)
-# If defined, the bot rotates primary commenting across agents and coordinates reactions:
-# - Primary agent drafts the top-level response (or collaborates if Facebook comments exist).
-# - Secondary agents evaluate whether they can post a BETTER standalone comment, OR
-#   LIKE + THREADED REPLY to the existing comment, OR just LIKE (real members' comments only).
-# - On a TEAMMATE's comment an agent never likes or agrees: it posts only when its own notes
-#   give a more accurate answer (standalone comment or a correcting reply), otherwise it skips.
+# Multi-Agent Swarm Configuration (100+ Groups Ready)
+# - If agents omit `groups` / `groups_file`, global groups are automatically
+#   sharded evenly across all configured agents (e.g. 100 groups / 5 agents = 20 each).
+# - Each agent maintains its own Chrome profile (`data/profiles/<agent_id>/`) and optional proxy.
+# - On real members' comments, an agent can post a better comment, like+reply, or like.
+# - On a teammate's comment, another agent speaks only if its own `knowledge_file` has
+#   a more accurate answer (standalone comment or correcting reply), otherwise skips.
 # ----------------------------------------------------------------------------
 agents:
   agent_1:
-    name: "Ali (Food & Living)"
-    persona: "a friendly local who has lived in Lahore for 10 years and knows street food, old city, and budget stays"
+    name: "Ali (Neighborhoods & Transport)"
+    persona: "a friendly local who knows metro, buses, taxis, and best neighborhoods to stay"
     knowledge_file: "knowledge.md"
     browser_channel: chrome
+    # proxy: "http://user:pass@host:port"
+    # groups_file: "groups_agent1.txt"   # optional: override global sharding with explicit groups
     post:
       auto_post: false
       auto_post_min_confidence: high
@@ -67,10 +76,11 @@ agents:
       allow_better_comment: true
 
   agent_2:
-    name: "Hamza (Culture & Sights)"
-    persona: "a passionate local heritage guide who loves recommending historical architecture, museums, and safe walking tips"
+    name: "Hamza (Activities & Dining)"
+    persona: "a knowledgeable local guide who specializes in attractions, desert tours, and dining"
     knowledge_file: "knowledge.md"
     browser_channel: chrome
+    # proxy: "http://user:pass@host:port"
     post:
       auto_post: false
       auto_post_min_confidence: high
@@ -79,6 +89,6 @@ agents:
       min_delay_seconds: 90
       max_delay_seconds: 240
     collaboration:
-      min_delay_after_primary_mins: 15  # wait at least 15m after primary comment before reacting
-      allow_reply: true                 # may add a correcting threaded reply under a teammate's comment
-      allow_better_comment: true        # may post a more accurate standalone comment
+      min_delay_after_primary_mins: 15
+      allow_reply: true
+      allow_better_comment: true

@@ -1,14 +1,16 @@
 """Command line: login, scan, review, post, run, loop, status, history, try.
 
-Supports single-account bot mode and multi-agent collaborative swarm mode.
+Supports single-account mode and parallel multi-agent swarm mode across 100+ groups.
 """
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import datetime as dt
 import random
 import subprocess
 import sys
+import threading
 import time
 import webbrowser
 
@@ -17,6 +19,12 @@ from .config import HISTORY_CSV, get_agent_config, get_agents, load_config
 from .store import Store
 
 CONFIDENCE_RANK = {"low": 0, "medium": 1, "high": 2}
+_PRINT_LOCK = threading.Lock()
+
+
+def _log(msg: str) -> None:
+    with _PRINT_LOCK:
+        print(msg, flush=True)
 
 
 def _browser(agent_cfg: dict, agent_id: str = "default", headless: bool | None = None):
@@ -24,6 +32,7 @@ def _browser(agent_cfg: dict, agent_id: str = "default", headless: bool | None =
         agent_id=agent_id,
         headless=agent_cfg["scan"]["headless"] if headless is None else headless,
         channel=agent_cfg.get("browser_channel", "chrome"),
+        proxy=agent_cfg.get("proxy"),
     )
 
 
@@ -36,19 +45,6 @@ def _notify(message: str) -> None:
         )
     except Exception:
         pass
-
-
-def _pick_primary_agent(agents: dict[str, dict], store: Store, index: int, forced_agent: str | None = None) -> str:
-    """Select which agent acts as primary commenter for a post (round-robin among eligible agents)."""
-    agent_ids = list(agents.keys())
-    if forced_agent and forced_agent in agents:
-        return forced_agent
-    eligible = [
-        aid for aid in agent_ids
-        if store.posted_today_by_agent(aid) < int(agents[aid]["post"]["max_per_day"])
-    ]
-    pool = eligible or agent_ids
-    return pool[index % len(pool)]
 
 
 def _coordinate_post(
@@ -89,7 +85,7 @@ def _coordinate_post(
         except Exception as exc:
             if isinstance(exc, sec_drafter.setup_errors):
                 raise SystemExit(f"AI model setup problem for {sec_id} (check API key/model): {exc}")
-            print(f"  collaboration check failed for {sec_id}: {exc!r}")
+            _log(f"  collaboration check failed for {sec_id}: {exc!r}")
             continue
 
         if not collab or collab.action == "skip":
@@ -159,7 +155,7 @@ def _coordinate_post(
             "comment": f"MORE ACCURATE COMMENT: '{content}'",
             "reply": f"CORRECTING REPLY: '{content}'",
         }
-        print(f"  -> [{sec_id}] Planned {labels.get(action, action)} on [{primary_name}] (delay {delay_mins}m)")
+        _log(f"  -> [{sec_id}] Planned {labels.get(action, action)} on [{primary_name}] (delay {delay_mins}m)")
 
     return created_count
 
@@ -191,16 +187,213 @@ def cmd_login(cfg: dict, args) -> None:
         print(f"Logging in Facebook for agent '{agent_id}' ({agent_cfg.get('name', agent_id)})...")
         with _browser(agent_cfg, agent_id=agent_id, headless=False) as ctx:
             page = ctx.new_page()
-            page.goto("https://www.facebook.com/")
+            try:
+                page.goto("https://www.facebook.com/", wait_until="domcontentloaded", timeout=60_000)
+            except Exception as exc:
+                print(f"Note: Facebook is still loading ({exc.__class__.__name__}); finish loading/login in the browser window.")
             input(f"Log in to Facebook for agent '{agent_id}' in the browser window (incl. 2FA), then press Enter... ")
         print(f"Saved. Profile for agent '{agent_id}' is ready.")
 
 
 # ---- scan -----------------------------------------------------------------
 
-def cmd_scan(cfg: dict, args) -> None:
-    from .drafter import Drafter  # imported here so `login` works without an API key
+def _process_new_post(
+    store: Store,
+    drafter,
+    agent_id: str,
+    agent_cfg: dict,
+    group_url: str,
+    post: dict,
+    max_age: dt.timedelta,
+    baseline: bool,
+) -> dict[str, int]:
+    """Claim and evaluate a single scraped post for one agent. Returns stat deltas."""
+    stats = {"new": 0, "drafted": 0, "auto_approved": 0, "errors": 0}
+    post_id = post["post_id"]
+    created = post.get("created_at")
+
+    if created and dt.datetime.now() - dt.datetime.fromtimestamp(created) > max_age:
+        claimed, _ = store.claim_post(post, group_url, "ignored", "older than max_post_age_hours", baseline=baseline)
+        if claimed:
+            stats["new"] = 1
+        return stats
+
+    if not post.get("text"):
+        claimed, _ = store.claim_post(post, group_url, "ignored", "no text (photo or link only)", baseline=baseline)
+        if claimed:
+            stats["new"] = 1
+        return stats
+
+    claimed, first_time = store.claim_post(post, group_url, "new", baseline=baseline)
+    if not claimed:
+        return stats
+    stats["new"] = 1
+
+    ext_comments = post.get("comments") or []
+    auto = agent_cfg["post"]["auto_post"]
+    min_rank = CONFIDENCE_RANK[agent_cfg["post"]["auto_post_min_confidence"]]
+    tag = " [first-time poster]" if first_time else ""
+
+    if ext_comments:
+        top_level = [c for c in ext_comments if not c.get("is_reply")] or ext_comments
+        first_ext = top_level[0]
+        try:
+            collab = drafter.analyze_collaboration(
+                post_text=post["text"],
+                primary_comment=first_ext["text"],
+                primary_agent_name=first_ext.get("author") or "a group member",
+                existing_replies=[c["text"] for c in ext_comments if c is not first_ext],
+            )
+        except Exception as exc:
+            store.discard_post(post_id)
+            if isinstance(exc, drafter.setup_errors):
+                raise
+            stats["errors"] = 1
+            _log(f"  [{agent_id}] drafting failed, will retry next scan: {exc!r}")
+            return stats
+
+        if not collab or collab.action == "skip":
+            store.save_analysis(
+                post_id,
+                collab.model_dump() if collab else {"skip_reason": "existing comments sufficient"},
+                "ignored",
+            )
+            return stats
+
+        stats["drafted"] = 1
+        is_auto = auto and CONFIDENCE_RANK[collab.confidence] >= min_rank
+        status = "approved" if is_auto else "pending"
+        by = "auto" if is_auto else None
+        content = collab.reply if collab.action in ("comment", "reply", "like_and_reply") else ""
+
+        post_status = status if collab.action == "comment" else "engaged"
+        store.save_analysis(post_id, collab.model_dump(), post_status, primary_agent_id=agent_id)
+        if collab.action == "comment" and is_auto:
+            store.approve(post_id, content, by="auto", primary_agent_id=agent_id)
+        if is_auto:
+            stats["auto_approved"] = 1
+
+        store.add_action(
+            post_id=post_id,
+            agent_id=agent_id,
+            action_type=collab.action,
+            content=content,
+            target_agent_id=first_ext.get("author") or "group_member",
+            target_comment_text="" if collab.action == "comment" else first_ext["text"],
+            confidence=collab.confidence,
+            analysis=collab.model_dump(),
+            status=status,
+            approved_by=by,
+        )
+        _log(f"  + [{agent_id}] {collab.action.upper()} (existing FB comment){tag}: {content or '(like)'}")
+        return stats
+
+    # No existing comments -> draft primary standalone comment
+    try:
+        analysis = drafter.analyze(post["text"], first_time_poster=first_time)
+    except Exception as exc:
+        store.discard_post(post_id)
+        if isinstance(exc, drafter.setup_errors):
+            raise
+        stats["errors"] = 1
+        _log(f"  [{agent_id}] drafting failed, will retry next scan: {exc!r}")
+        return stats
+
+    if analysis is None:
+        store.set_status(post_id, "ignored", "model declined to draft")
+        return stats
+    if not analysis.relevant:
+        store.save_analysis(post_id, analysis.model_dump(), "ignored")
+        return stats
+
+    stats["drafted"] = 1
+    is_auto = auto and CONFIDENCE_RANK[analysis.confidence] >= min_rank
+    status = "approved" if is_auto else "pending"
+    by = "auto" if is_auto else None
+
+    store.save_analysis(post_id, analysis.model_dump(), status, primary_agent_id=agent_id)
+    if is_auto:
+        store.approve(post_id, analysis.reply, by="auto", primary_agent_id=agent_id)
+        stats["auto_approved"] = 1
+
+    store.add_action(
+        post_id=post_id,
+        agent_id=agent_id,
+        action_type="comment",
+        content=analysis.reply,
+        confidence=analysis.confidence,
+        analysis=analysis.model_dump(),
+        status=status,
+        approved_by=by,
+    )
+    _log(f"  + [{agent_id}] {post.get('author_name') or '?'}{tag}: {analysis.reply}")
+    return stats
+
+
+def _scan_agent_worker(
+    agent_id: str,
+    agent_cfg: dict,
+    groups: list[str],
+    known_ids: set[str],
+    baseline: bool,
+    debug: bool,
+) -> dict[str, int]:
+    """Scan all groups assigned to one agent using its own browser profile and proxy."""
+    from .drafter import Drafter
     from .scraper import scrape_group
+
+    totals = {"new": 0, "drafted": 0, "auto_approved": 0, "errors": 0, "groups": 0}
+    if not groups:
+        return totals
+
+    drafter = Drafter(agent_cfg)
+    max_age = dt.timedelta(hours=int(agent_cfg["scan"]["max_post_age_hours"]))
+    scrolls = int(agent_cfg["scan"]["scrolls"])
+    stop_after_seen = int(agent_cfg["scan"].get("stop_after_seen", 3))
+
+    with Store() as store, _browser(agent_cfg, agent_id=agent_id) as ctx:
+        for idx, group_url in enumerate(groups, 1):
+            _log(f"[{agent_id}] Scanning ({idx}/{len(groups)}): {group_url}")
+            try:
+                posts = scrape_group(
+                    ctx,
+                    group_url,
+                    scrolls,
+                    debug=debug,
+                    known_ids=known_ids,
+                    stop_after_seen=stop_after_seen,
+                    agent_id=agent_id,
+                )
+            except NotLoggedIn:
+                raise
+            except Exception as exc:
+                _log(f"  [{agent_id}] group scan failed ({group_url}): {exc!r}")
+                totals["errors"] += 1
+                continue
+
+            totals["groups"] += 1
+            _log(f"  [{agent_id}] {len(posts)} posts loaded")
+            for post in posts:
+                post_id = post["post_id"]
+                if post.get("comments") and store.has_post(post_id):
+                    store.save_existing_comments(post_id, post["comments"])
+                if store.has_post(post_id):
+                    continue
+                try:
+                    delta = _process_new_post(
+                        store, drafter, agent_id, agent_cfg, group_url, post, max_age, baseline
+                    )
+                except drafter.setup_errors as exc:
+                    raise SystemExit(f"AI model setup problem for {agent_id} (check API key/model): {exc}")
+                for k, v in delta.items():
+                    totals[k] += v
+                known_ids.add(post_id)
+
+    return totals
+
+
+def cmd_scan(cfg: dict, args) -> None:
+    from .drafter import Drafter
 
     agents = get_agents(cfg)
     agent_ids = list(agents.keys())
@@ -208,166 +401,86 @@ def cmd_scan(cfg: dict, args) -> None:
     if forced_agent and forced_agent not in agents:
         raise SystemExit(f"Unknown agent '{forced_agent}'. Configured agents: {', '.join(agent_ids)}")
 
-    scout_id = forced_agent or agent_ids[0]
-    scout_cfg = agents[scout_id]
-    drafters = {aid: Drafter(acfg) for aid, acfg in agents.items()}
+    target_ids = [forced_agent] if forced_agent else agent_ids
+    all_groups_flag = getattr(args, "all_groups", False)
+    workers_arg = getattr(args, "workers", None)
+    workers = int(workers_arg if workers_arg is not None else cfg["scan"].get("max_parallel_agents", 2))
+    workers = max(1, min(workers, len(target_ids)))
 
-    max_age = dt.timedelta(hours=cfg["scan"]["max_post_age_hours"])
-    new_count = drafted = auto_approved = draft_errors = 0
-    coordinated_actions = 0
-
-    with Store() as store, _browser(scout_cfg, agent_id=scout_id) as ctx:
+    with Store() as store:
         baseline = store.is_empty()
         stale = store.discard_unfinished()
         if stale:
             print(f"Retrying {stale} post(s) left unfinished by an interrupted scan.")
-        rotation_idx = store.total_posts()
+        known_ids = store.known_post_ids()
 
-        for group_url in cfg["groups"]:
-            print(f"Scanning {group_url} (Scout: {scout_id})...")
-            posts = scrape_group(ctx, group_url, cfg["scan"]["scrolls"], debug=args.debug)
-            print(f"  {len(posts)} posts loaded")
+    # Build per-agent group list
+    agent_groups: dict[str, list[str]] = {}
+    for aid in target_ids:
+        if forced_agent and all_groups_flag:
+            agent_groups[aid] = list(cfg["groups"])
+        else:
+            agent_groups[aid] = list(agents[aid]["groups"])
 
-            for post in posts:
-                post_id = post["post_id"]
-                if post.get("comments") and store.has_post(post_id):
-                    store.save_existing_comments(post_id, post["comments"])
+    # Initialize drafters once up-front to fail fast on bad API keys
+    drafters = {aid: Drafter(agents[aid]) for aid in agents}
 
-                # Process brand-new post
-                if not store.has_post(post_id):
-                    new_count += 1
-                    created = post.get("created_at")
-                    if created and dt.datetime.now() - dt.datetime.fromtimestamp(created) > max_age:
-                        store.add_post(post, group_url, "ignored", "older than max_post_age_hours", baseline=baseline)
-                        continue
-                    if not post.get("text"):
-                        store.add_post(post, group_url, "ignored", "no text (photo or link only)", baseline=baseline)
-                        continue
+    totals = {"new": 0, "drafted": 0, "auto_approved": 0, "errors": 0, "groups": 0}
+    login_failures: list[tuple[str, NotLoggedIn]] = []
 
-                    first_time = store.add_post(post, group_url, "new", baseline=baseline)
-                    primary_id = _pick_primary_agent(agents, store, rotation_idx, forced_agent=forced_agent)
-                    rotation_idx += 1
-                    primary_cfg = agents[primary_id]
-                    primary_drafter = drafters[primary_id]
+    if workers == 1 or len(target_ids) == 1:
+        for aid in target_ids:
+            try:
+                res = _scan_agent_worker(aid, agents[aid], agent_groups[aid], known_ids, baseline, args.debug)
+                for k, v in res.items():
+                    totals[k] += v
+            except NotLoggedIn as exc:
+                login_failures.append((aid, exc))
+                _log(f"[{aid}] Stopped (login needed): {exc}")
+    else:
+        print(f"Starting parallel scan across {len(target_ids)} agents (workers={workers})...")
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = {
+                pool.submit(
+                    _scan_agent_worker,
+                    aid,
+                    agents[aid],
+                    agent_groups[aid],
+                    set(known_ids),
+                    baseline,
+                    args.debug,
+                ): aid
+                for aid in target_ids
+            }
+            for fut in as_completed(futs):
+                aid = futs[fut]
+                try:
+                    res = fut.result()
+                    for k, v in res.items():
+                        totals[k] += v
+                except NotLoggedIn as exc:
+                    login_failures.append((aid, exc))
+                    _log(f"[{aid}] Stopped (login needed): {exc}")
 
-                    ext_comments = post.get("comments") or []
-                    if ext_comments:
-                        # Existing comment(s) from Facebook members already present!
-                        # Evaluate whether primary agent can write a better comment or like+reply.
-                        top_level = [c for c in ext_comments if not c.get("is_reply")] or ext_comments
-                        first_ext = top_level[0]
-                        try:
-                            collab = primary_drafter.analyze_collaboration(
-                                post_text=post["text"],
-                                primary_comment=first_ext["text"],
-                                primary_agent_name=first_ext.get("author") or "a group member",
-                                existing_replies=[c["text"] for c in ext_comments if c is not first_ext],
-                            )
-                        except Exception as exc:
-                            store.discard_post(post_id)
-                            if isinstance(exc, primary_drafter.setup_errors):
-                                raise SystemExit(f"AI model setup problem (check API key/model): {exc}")
-                            draft_errors += 1
-                            print(f"  drafting failed, will retry next scan: {exc!r}")
-                            continue
+    if len(login_failures) == len(target_ids):
+        raise login_failures[0][1]
 
-                        if not collab or collab.action == "skip":
-                            store.save_analysis(
-                                post_id,
-                                collab.model_dump() if collab else {"skip_reason": "existing comments sufficient"},
-                                "ignored",
-                            )
-                            continue
-
-                        drafted += 1
-                        auto = primary_cfg["post"]["auto_post"]
-                        min_rank = CONFIDENCE_RANK[primary_cfg["post"]["auto_post_min_confidence"]]
-                        is_auto = auto and CONFIDENCE_RANK[collab.confidence] >= min_rank
-                        status = "approved" if is_auto else "pending"
-                        by = "auto" if is_auto else None
-                        content = collab.reply if collab.action in ("comment", "reply", "like_and_reply") else ""
-
-                        # Only a top-level comment makes the post itself pending/approved. A like or
-                        # threaded reply lives in agent_actions alone; the post is just 'engaged', so the
-                        # legacy queue and the secondary agents never mistake it for a primary comment.
-                        post_status = status if collab.action == "comment" else "engaged"
-                        store.save_analysis(post_id, collab.model_dump(), post_status, primary_agent_id=primary_id)
-                        if collab.action == "comment" and is_auto:
-                            store.approve(post_id, content, by="auto", primary_agent_id=primary_id)
-                            auto_approved += 1
-                        elif is_auto:
-                            auto_approved += 1
-
-                        store.add_action(
-                            post_id=post_id,
-                            agent_id=primary_id,
-                            action_type=collab.action,
-                            content=content,
-                            target_agent_id=first_ext.get("author") or "group_member",
-                            target_comment_text="" if collab.action == "comment" else first_ext["text"],
-                            confidence=collab.confidence,
-                            analysis=collab.model_dump(),
-                            status=status,
-                            approved_by=by,
-                        )
-                        tag = " [first-time poster]" if first_time else ""
-                        print(f"  + [{primary_id}] {collab.action.upper()} (existing FB comment){tag}: {content or '(like)'}")
-                    else:
-                        # No existing comments yet -> draft primary standalone comment
-                        try:
-                            analysis = primary_drafter.analyze(post["text"], first_time_poster=first_time)
-                        except Exception as exc:
-                            store.discard_post(post_id)
-                            if isinstance(exc, primary_drafter.setup_errors):
-                                raise SystemExit(f"AI model setup problem (check API key/model): {exc}")
-                            draft_errors += 1
-                            print(f"  drafting failed, will retry next scan: {exc!r}")
-                            continue
-
-                        if analysis is None:
-                            store.set_status(post_id, "ignored", "model declined to draft")
-                            continue
-                        if not analysis.relevant:
-                            store.save_analysis(post_id, analysis.model_dump(), "ignored")
-                            continue
-
-                        drafted += 1
-                        auto = primary_cfg["post"]["auto_post"]
-                        min_rank = CONFIDENCE_RANK[primary_cfg["post"]["auto_post_min_confidence"]]
-                        is_auto = auto and CONFIDENCE_RANK[analysis.confidence] >= min_rank
-                        status = "approved" if is_auto else "pending"
-                        by = "auto" if is_auto else None
-
-                        store.save_analysis(post_id, analysis.model_dump(), status, primary_agent_id=primary_id)
-                        if is_auto:
-                            store.approve(post_id, analysis.reply, by="auto", primary_agent_id=primary_id)
-                            auto_approved += 1
-
-                        store.add_action(
-                            post_id=post_id,
-                            agent_id=primary_id,
-                            action_type="comment",
-                            content=analysis.reply,
-                            confidence=analysis.confidence,
-                            analysis=analysis.model_dump(),
-                            status=status,
-                            approved_by=by,
-                        )
-                        tag = " [first-time poster]" if first_time else ""
-                        print(f"  + [{primary_id}] {post.get('author_name') or '?'}{tag}: {analysis.reply}")
-
-                # Coordinate secondary agents ONLY once primary comment is approved/posted (never while unreviewed 'pending')
-                if len(agents) > 1 and post.get("text"):
-                    primary_info = store.get_primary_comment(post_id, include_pending=False)
-                    if primary_info:
-                        coordinated_actions += _coordinate_post(
-                            store, post_id, post["text"], agents, drafters, primary_info
-                        )
-
+    # Peer coordination pass across all agents (teammates with different knowledge_file check accuracy)
+    coordinated_actions = 0
+    with Store() as store:
+        if len(agents) > 1:
+            for row in store.posts_ready_for_collaboration():
+                primary_info = store.get_primary_comment(row["post_id"], include_pending=False)
+                if primary_info:
+                    coordinated_actions += _coordinate_post(
+                        store, row["post_id"], row["text"], agents, drafters, primary_info
+                    )
         pending = len(store.pending_actions())
+
     print(
-        f"New posts: {new_count}, replies drafted: {drafted}, auto-approved: {auto_approved}, "
-        f"coordinated actions: {coordinated_actions}, drafting errors: {draft_errors}, waiting for review: {pending}"
+        f"Groups scanned: {totals['groups']}, New posts: {totals['new']}, replies drafted: {totals['drafted']}, "
+        f"auto-approved: {totals['auto_approved']}, coordinated actions: {coordinated_actions}, "
+        f"errors: {totals['errors']}, waiting for review: {pending}"
     )
     if pending:
         _notify(f"{pending} draft replies waiting: python bot.py review")
@@ -385,7 +498,6 @@ def _review(store: Store, agent_id: str | None = None) -> None:
     pending = store.pending_actions(agent_id=agent_id)
     if not pending:
         legacy_pending = store.by_status("pending") if not agent_id else []
-        # Only review legacy rows that don't have agent_actions
         legacy_only = [
             r for r in legacy_pending
             if not store.get_post_actions(r["post_id"])
@@ -474,7 +586,8 @@ def cmd_post(cfg: dict, args) -> None:
         _post_multi(cfg, args, store)
 
 
-def _post_multi(cfg: dict, args, store: Store) -> None:
+def _post_agent_worker(agent_id: str, agent_cfg: dict, dry_run: bool) -> tuple[int, list[str]]:
+    """Execute all due actions for a single agent inside its own browser & DB session."""
     from .poster import (
         PostError,
         PostUnverified,
@@ -484,77 +597,116 @@ def _post_multi(cfg: dict, args, store: Store) -> None:
         reply_to_comment,
     )
 
+    executed = 0
+    newly_posted_primary: list[str] = []
+
+    with Store() as store:
+        pc = agent_cfg["post"]
+        due = store.due_actions(agent_id=agent_id)
+        if not due:
+            return 0, []
+
+        room_today = pc["max_per_day"] - store.posted_today_by_agent(agent_id)
+        batch = due[: max(0, min(pc["max_per_run"], room_today))]
+        if not batch:
+            _log(f"[{agent_id}] Daily limit ({pc['max_per_day']}) reached; {len(due)} waiting.")
+            return 0, []
+
+        _log(f"\n--- Posting batch for [{agent_id}] ({len(batch)} actions) ---")
+        with _browser(agent_cfg, agent_id=agent_id) as ctx:
+            for i, act in enumerate(batch):
+                if i:
+                    wait = random.uniform(pc["min_delay_seconds"], pc["max_delay_seconds"])
+                    _log(f"  [{agent_id}] waiting {wait:.0f}s")
+                    time.sleep(wait)
+
+                action_type = act["action_type"]
+                post_url = act["url"]
+                target_comment = act["live_target_comment"] or act["target_comment_text"] or ""
+                _log(f"[{agent_id}] Executing {action_type.upper()} on {post_url}")
+
+                try:
+                    if action_type == "comment":
+                        _log(f"  [{agent_id}] Top-level comment: {act['content']}")
+                        post_comment(
+                            ctx, post_url, act["content"], pc["comment_box_labels"],
+                            dry_run=dry_run, agent_id=agent_id,
+                        )
+                    elif action_type == "like":
+                        _log(f"  [{agent_id}] Liking comment: {target_comment[:45]}...")
+                        like_comment(ctx, post_url, target_comment, dry_run=dry_run, agent_id=agent_id)
+                    elif action_type == "reply":
+                        _log(f"  [{agent_id}] Replying to: {target_comment[:45]}... -> {act['content']}")
+                        reply_to_comment(
+                            ctx, post_url, target_comment, act["content"],
+                            pc["comment_box_labels"], dry_run=dry_run, agent_id=agent_id,
+                        )
+                    elif action_type == "like_and_reply":
+                        _log(f"  [{agent_id}] Liking & Replying to: {target_comment[:45]}... -> {act['content']}")
+                        like_and_reply_comment(
+                            ctx, post_url, target_comment, act["content"],
+                            pc["comment_box_labels"], dry_run=dry_run, agent_id=agent_id,
+                        )
+
+                    if not dry_run:
+                        store.mark_action_executed(act["action_id"])
+                        executed += 1
+                        if action_type == "comment":
+                            newly_posted_primary.append(act["post_id"])
+                        _log(f"  [{agent_id}] Success")
+                except PostUnverified as exc:
+                    if not dry_run:
+                        store.mark_action_executed(act["action_id"], unverified_error=str(exc))
+                        if action_type == "comment":
+                            newly_posted_primary.append(act["post_id"])
+                    _log(f"  [{agent_id}] Unverified: {exc}")
+                except PostError as exc:
+                    if not dry_run:
+                        store.set_action_status(act["action_id"], "failed", error=str(exc))
+                    _log(f"  [{agent_id}] Failed: {exc}")
+
+    return executed, newly_posted_primary
+
+
+def _post_multi(cfg: dict, args, store: Store) -> None:
     agents = get_agents(cfg)
     target_agent = getattr(args, "agent", None)
     if target_agent and target_agent not in agents:
         raise SystemExit(f"Unknown agent '{target_agent}'. Configured agents: {', '.join(agents.keys())}")
     agents_to_run = [target_agent] if target_agent else list(agents.keys())
 
-    total_executed = 0
+    workers_arg = getattr(args, "workers", None)
+    workers = int(workers_arg if workers_arg is not None else cfg["post"].get("max_parallel_agents", 2))
+    workers = max(1, min(workers, len(agents_to_run)))
+
     newly_posted_primary_posts: list[str] = []
+    login_failures: list[tuple[str, NotLoggedIn]] = []
 
-    for agent_id in agents_to_run:
-        agent_cfg = agents[agent_id]
-        pc = agent_cfg["post"]
-        due = store.due_actions(agent_id=agent_id)
-        if not due:
-            continue
-
-        room_today = pc["max_per_day"] - store.posted_today_by_agent(agent_id)
-        batch = due[: max(0, min(pc["max_per_run"], room_today))]
-        if not batch:
-            print(f"[{agent_id}] Daily limit ({pc['max_per_day']}) reached; {len(due)} waiting.")
-            continue
-
-        print(f"\n--- Posting batch for [{agent_id}] ({len(batch)} actions) ---")
-        with _browser(agent_cfg, agent_id=agent_id) as ctx:
-            for i, act in enumerate(batch):
-                if i:
-                    wait = random.uniform(pc["min_delay_seconds"], pc["max_delay_seconds"])
-                    print(f"  [{agent_id}] waiting {wait:.0f}s")
-                    time.sleep(wait)
-
-                action_type = act["action_type"]
-                post_url = act["url"]
-                target_comment = act["live_target_comment"] or act["target_comment_text"] or ""
-                print(f"[{agent_id}] Executing {action_type.upper()} on {post_url}")
-
+    if workers == 1 or len(agents_to_run) == 1:
+        for aid in agents_to_run:
+            try:
+                _, posted_ids = _post_agent_worker(aid, agents[aid], args.dry_run)
+                newly_posted_primary_posts.extend(posted_ids)
+            except NotLoggedIn as exc:
+                login_failures.append((aid, exc))
+                _log(f"[{aid}] Stopped (login needed): {exc}")
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = {
+                pool.submit(_post_agent_worker, aid, agents[aid], args.dry_run): aid
+                for aid in agents_to_run
+            }
+            for fut in as_completed(futs):
+                aid = futs[fut]
                 try:
-                    if action_type == "comment":
-                        print(f"  Top-level comment: {act['content']}")
-                        post_comment(ctx, post_url, act["content"], pc["comment_box_labels"], dry_run=args.dry_run)
-                    elif action_type == "like":
-                        print(f"  Liking comment: {target_comment[:45]}...")
-                        like_comment(ctx, post_url, target_comment, dry_run=args.dry_run)
-                    elif action_type == "reply":
-                        print(f"  Replying to: {target_comment[:45]}... -> {act['content']}")
-                        reply_to_comment(
-                            ctx, post_url, target_comment, act["content"],
-                            pc["comment_box_labels"], dry_run=args.dry_run
-                        )
-                    elif action_type == "like_and_reply":
-                        print(f"  Liking & Replying to: {target_comment[:45]}... -> {act['content']}")
-                        like_and_reply_comment(
-                            ctx, post_url, target_comment, act["content"],
-                            pc["comment_box_labels"], dry_run=args.dry_run
-                        )
+                    _, posted_ids = fut.result()
+                    newly_posted_primary_posts.extend(posted_ids)
+                except NotLoggedIn as exc:
+                    login_failures.append((aid, exc))
+                    _log(f"[{aid}] Stopped (login needed): {exc}")
 
-                    if not args.dry_run:
-                        store.mark_action_executed(act["action_id"])
-                        total_executed += 1
-                        if action_type == "comment":
-                            newly_posted_primary_posts.append(act["post_id"])
-                        print("  Success")
-                except PostUnverified as exc:
-                    if not args.dry_run:
-                        store.mark_action_executed(act["action_id"], unverified_error=str(exc))
-                        if action_type == "comment":
-                            newly_posted_primary_posts.append(act["post_id"])
-                    print(f"  Unverified: {exc}")
-                except PostError as exc:
-                    if not args.dry_run:
-                        store.set_action_status(act["action_id"], "failed", error=str(exc))
-                    print(f"  Failed: {exc}")
+    if len(login_failures) == len(agents_to_run):
+        raise login_failures[0][1]
 
     # Legacy queue (only posts without agent_actions rows)
     legacy_approved = store.legacy_approved()
@@ -646,8 +798,9 @@ def cmd_loop(cfg: dict, args) -> None:
 def cmd_status(cfg: dict, args) -> None:
     with Store() as store:
         agents = get_agents(cfg)
+        total_groups = len({u for a in agents.values() for u in (a.get("groups") or [])})
         print("=== Facebook Bot Swarm Status ===")
-        print(f"Configured Agents: {len(agents)} ({', '.join(agents.keys())})")
+        print(f"Configured Agents: {len(agents)} ({', '.join(agents.keys())}) | Total Unique Groups: {total_groups}")
         print("Posts in DB:", store.counts() or "none yet")
         print("\nAgent Activity Today:")
         for aid, acfg in agents.items():
@@ -656,8 +809,10 @@ def cmd_status(cfg: dict, args) -> None:
             waiting_delay = store.waiting_delay_count(aid)
             pending = len(store.pending_actions(agent_id=aid))
             max_d = acfg["post"]["max_per_day"]
+            grp_cnt = len(acfg.get("groups") or [])
+            proxy_tag = f" | proxy: {acfg['proxy']['server']}" if acfg.get("proxy") else ""
             print(
-                f"  [{aid}] '{acfg.get('name', aid)}': {posted}/{max_d} posted today | "
+                f"  [{aid}] '{acfg.get('name', aid)}' ({grp_cnt} groups{proxy_tag}): {posted}/{max_d} posted today | "
                 f"{due} ready now | {waiting_delay} waiting delay | {pending} pending review"
             )
 
@@ -722,8 +877,10 @@ def main(argv: list[str] | None = None) -> None:
     p_login = sub.add_parser("login", help="log in to Facebook once in the bot's browser (or for a specific agent)")
     p_login.add_argument("--agent", help="agent id to log in (e.g. agent_1, agent_2)")
 
-    p_scan = sub.add_parser("scan", help="find new posts and coordinate drafts among agents")
-    p_scan.add_argument("--agent", help="force a specific agent to scout and take primary comments")
+    p_scan = sub.add_parser("scan", help="find new posts and coordinate drafts across sharded agents")
+    p_scan.add_argument("--agent", help="run scan for one specific agent only")
+    p_scan.add_argument("--all-groups", action="store_true", help="with --agent, scan all global groups instead of just its shard")
+    p_scan.add_argument("--workers", type=int, help="number of parallel agent browsers during scan")
     p_scan.add_argument("--debug", action="store_true", help="save raw Facebook data to data/debug/")
 
     p_review = sub.add_parser("review", help="approve, edit or skip drafted comments, likes and replies")
@@ -731,19 +888,23 @@ def main(argv: list[str] | None = None) -> None:
 
     p_post = sub.add_parser("post", help="post approved comments, likes and replies")
     p_post.add_argument("--agent", help="only execute actions for this specific agent")
+    p_post.add_argument("--workers", type=int, help="number of parallel agent browsers during post")
     p_post.add_argument("--dry-run", action="store_true", help="open posts and find buttons, do not click or type")
 
     p_run = sub.add_parser("run", help="scan, coordinate, then execute actions")
-    p_run.add_argument("--agent", help="force a specific agent for primary scouting/posting")
+    p_run.add_argument("--agent", help="run cycle for one specific agent only")
+    p_run.add_argument("--all-groups", action="store_true")
+    p_run.add_argument("--workers", type=int, help="number of parallel agent browsers")
     p_run.add_argument("--debug", action="store_true")
     p_run.add_argument("--dry-run", action="store_true")
 
     p_loop = sub.add_parser("loop", help="run every N minutes in this terminal")
     p_loop.add_argument("--minutes", type=int, default=60)
+    p_loop.add_argument("--workers", type=int, help="number of parallel agent browsers")
     p_loop.add_argument("--debug", action="store_true")
     p_loop.add_argument("--dry-run", action="store_true")
 
-    sub.add_parser("status", help="show counts, agent activities, and recent failures")
+    sub.add_parser("status", help="show counts, agent activities, groups and recent failures")
 
     p_hist = sub.add_parser("history", help="list posts commented on and update CSV")
     p_hist.add_argument("--limit", type=int, default=20)

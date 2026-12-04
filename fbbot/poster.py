@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -186,16 +187,30 @@ def _submit_reply(page: Page, box: Locator, reply_text: str) -> None:
         raise PostUnverified("Reply submitted, but not visible on the page; check the post by hand")
 
 
-def post_comment(ctx: BrowserContext, url: str, text: str, extra_labels: list[str], dry_run: bool = False) -> None:
-    # Drop blank labels: an empty alternative would match every text box on the page.
-    words = [w.strip() for w in COMMENT_WORDS + list(extra_labels or []) if w and w.strip()]
-    pattern = re.compile("|".join(re.escape(w) for w in words), re.I)
+@contextmanager
+def _open_post_page(ctx: BrowserContext, url: str, agent_id: str | None = None):
     page = ctx.new_page()
     try:
         page.goto(url, wait_until="domcontentloaded", timeout=60_000)
         page.wait_for_timeout(5_000)
-        ensure_logged_in(page)
+        ensure_logged_in(page, agent_id=agent_id)
+        yield page
+    finally:
+        page.close()
 
+
+def post_comment(
+    ctx: BrowserContext,
+    url: str,
+    text: str,
+    extra_labels: list[str],
+    dry_run: bool = False,
+    agent_id: str | None = None,
+) -> None:
+    # Drop blank labels: an empty alternative would match every text box on the page.
+    words = [w.strip() for w in COMMENT_WORDS + list(extra_labels or []) if w and w.strip()]
+    pattern = re.compile("|".join(re.escape(w) for w in words), re.I)
+    with _open_post_page(ctx, url, agent_id=agent_id) as page:
         box = _find_comment_box(page, pattern)
         if box is None:
             # Some layouts only show the box after pressing the "Comment" button.
@@ -222,18 +237,17 @@ def post_comment(ctx: BrowserContext, url: str, text: str, extra_labels: list[st
         snippet = text[:40]
         if not page.get_by_text(snippet, exact=False).count():
             raise PostUnverified("submitted, but the comment is not visible on the page; check the post by hand")
-    finally:
-        page.close()
 
 
-def like_comment(ctx: BrowserContext, url: str, target_comment_text: str, dry_run: bool = False) -> None:
+def like_comment(
+    ctx: BrowserContext,
+    url: str,
+    target_comment_text: str,
+    dry_run: bool = False,
+    agent_id: str | None = None,
+) -> None:
     """Find a specific comment on a post and click its Like button."""
-    page = ctx.new_page()
-    try:
-        page.goto(url, wait_until="domcontentloaded", timeout=60_000)
-        page.wait_for_timeout(5_000)
-        ensure_logged_in(page)
-
+    with _open_post_page(ctx, url, agent_id=agent_id) as page:
         container, snippet = _find_comment_container(page, target_comment_text)
         like_btn, already_liked = _find_like_button(container)
         if like_btn is None:
@@ -249,8 +263,6 @@ def like_comment(ctx: BrowserContext, url: str, target_comment_text: str, dry_ru
 
         like_btn.click()
         page.wait_for_timeout(2_000)
-    finally:
-        page.close()
 
 
 def reply_to_comment(
@@ -260,14 +272,10 @@ def reply_to_comment(
     reply_text: str,
     extra_labels: list[str] | None = None,
     dry_run: bool = False,
+    agent_id: str | None = None,
 ) -> None:
     """Find a specific comment, click 'Reply', type the reply and submit it."""
-    page = ctx.new_page()
-    try:
-        page.goto(url, wait_until="domcontentloaded", timeout=60_000)
-        page.wait_for_timeout(5_000)
-        ensure_logged_in(page)
-
+    with _open_post_page(ctx, url, agent_id=agent_id) as page:
         container, snippet = _find_comment_container(page, target_comment_text)
         reply_btn = _find_reply_button(container)
         if reply_btn is None:
@@ -285,8 +293,6 @@ def reply_to_comment(
             raise PostError("Reply comment box did not appear after clicking Reply")
 
         _submit_reply(page, box, reply_text)
-    finally:
-        page.close()
 
 
 def like_and_reply_comment(
@@ -296,14 +302,10 @@ def like_and_reply_comment(
     reply_text: str,
     extra_labels: list[str] | None = None,
     dry_run: bool = False,
+    agent_id: str | None = None,
 ) -> None:
     """Find a specific comment, Like it (if not already liked), then click Reply and submit."""
-    page = ctx.new_page()
-    try:
-        page.goto(url, wait_until="domcontentloaded", timeout=60_000)
-        page.wait_for_timeout(5_000)
-        ensure_logged_in(page)
-
+    with _open_post_page(ctx, url, agent_id=agent_id) as page:
         container, snippet = _find_comment_container(page, target_comment_text)
         like_btn, already_liked = _find_like_button(container)
         reply_btn = _find_reply_button(container)
@@ -329,5 +331,3 @@ def like_and_reply_comment(
             raise PostError("Reply comment box did not appear after clicking Reply")
 
         _submit_reply(page, box, reply_text)
-    finally:
-        page.close()
