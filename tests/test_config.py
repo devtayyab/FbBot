@@ -3,7 +3,14 @@ import pathlib
 import tempfile
 import unittest
 
-from fbbot.config import DEFAULTS, _load_groups_source, _merge, get_agents, parse_proxy
+from fbbot.config import (
+    DEFAULTS,
+    _load_groups_source,
+    _merge,
+    expand_agents_to_count,
+    get_agents,
+    parse_proxy,
+)
 
 
 class ConfigScalingTest(unittest.TestCase):
@@ -85,6 +92,37 @@ class ConfigScalingTest(unittest.TestCase):
         agents = get_agents(cfg)
         self.assertEqual(agents["agent_1"]["groups"], groups)
         self.assertEqual(agents["agent_2"]["groups"], groups)
+
+    def test_expand_agents_to_count_grows_and_slices_cleanly(self):
+        cfg = _merge(DEFAULTS, {
+            "groups": ["https://fb.com/g/1", "https://fb.com/g/2", "https://fb.com/g/3", "https://fb.com/g/4"],
+            "destination": "Dubai, UAE",
+            "agents": {
+                "agent_1": {"name": "Ali"},
+                "agent_2": {"name": "Hamza"},
+            },
+        })
+        expanded = expand_agents_to_count(cfg, 3)
+        self.assertEqual(list(expanded["agents"].keys()), ["agent_1", "agent_2", "agent_3"])
+        self.assertEqual(expanded["agents"]["agent_1"]["name"], "Ali")
+        self.assertEqual(len(get_agents(expanded)), 3)
+
+        sliced = expand_agents_to_count(cfg, 1)
+        self.assertEqual(list(sliced["agents"].keys()), ["agent_1"])
+
+    def test_get_agents_active_ids_shards_only_across_selected_agents(self):
+        groups = [f"https://fb.com/g/{i}" for i in range(4)]
+        cfg = _merge(DEFAULTS, {
+            "groups": groups,
+            "destination": "Dubai, UAE",
+            "agents": {"agent_1": {}, "agent_2": {}, "agent_3": {}},
+        })
+        active = get_agents(cfg, active_ids=["agent_1", "agent_3"])
+        self.assertEqual(list(active.keys()), ["agent_1", "agent_3"])
+        self.assertEqual(len(active["agent_1"]["groups"]), 2)
+        self.assertEqual(len(active["agent_3"]["groups"]), 2)
+        combined = active["agent_1"]["groups"] + active["agent_3"]["groups"]
+        self.assertEqual(set(combined), set(groups))
 
 
 if __name__ == "__main__":

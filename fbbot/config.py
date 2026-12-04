@@ -189,12 +189,45 @@ def get_profile_dir(agent_id: str | None = None) -> pathlib.Path:
     return PROFILES_DIR / agent_id
 
 
-def get_agents(cfg: dict) -> dict[str, dict]:
+def expand_agents_to_count(cfg: dict, count: int) -> dict:
+    """Return a copy of cfg containing `count` agents (creating agent_2..agent_N if needed)."""
+    if count < 1:
+        raise SystemExit("Agent count must be at least 1.")
+    out = copy.deepcopy(cfg)
+    existing = dict(out.get("agents") or {})
+    if not existing:
+        existing["agent_1"] = {
+            "name": "Agent 1",
+            "persona": out.get("persona", DEFAULTS["persona"]),
+            "knowledge_file": "knowledge.md",
+            "browser_channel": out.get("browser_channel", "chrome"),
+        }
+
+    ids = list(existing.keys())
+    if len(ids) >= count:
+        selected = {aid: existing[aid] for aid in ids[:count]}
+    else:
+        selected = dict(existing)
+        template = copy.deepcopy(existing[ids[0]])
+        idx = 1
+        while len(selected) < count:
+            aid = f"agent_{idx}"
+            if aid not in selected:
+                entry = copy.deepcopy(template)
+                entry["name"] = f"Agent {idx}"
+                selected[aid] = entry
+            idx += 1
+
+    out["agents"] = selected
+    return out
+
+
+def get_agents(cfg: dict, active_ids: list[str] | None = None) -> dict[str, dict]:
     """Return mapping of agent_id -> merged agent config (with sharded groups if shared)."""
     configured_agents = cfg.get("agents")
     if isinstance(configured_agents, dict) and configured_agents:
-        agent_ids = list(configured_agents.keys())
-        return {aid: get_agent_config(cfg, aid, agent_ids=agent_ids) for aid in agent_ids}
+        agent_ids = list(active_ids) if active_ids else list(configured_agents.keys())
+        return {aid: get_agent_config(cfg, aid, agent_ids=agent_ids) for aid in agent_ids if aid in configured_agents}
     return {"default": get_agent_config(cfg, "default", agent_ids=["default"])}
 
 

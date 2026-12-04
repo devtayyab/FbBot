@@ -1,170 +1,145 @@
-# FB Bot: Multi-Agent Travel Helper & Swarm
+# FbBot — Multi-Agent Facebook Group Lead & Engagement Bot
 
-## Purpose
-The bot automates engagement in Facebook travel and community groups from real Facebook accounts.
-
-It can operate in two modes:
-1. **Single-Agent Mode**: Reads posts in target groups, drafts helpful 1-2 sentence replies using local notes (`knowledge.md`), and posts comments after approval or auto-approval.
-2. **Multi-Agent Swarm Mode (Coordinated Team)**: Multiple agents/accounts rotate primary answering and collaborate organically on posts without spamming:
-   - **Primary Agent (Round-Robin Rotation)**: Picks up new traveler posts (unless comments already exist) and posts an authoritative, friendly answer.
-   - **Secondary Agent(s)** checking a teammate's comment act only when their own notes give a **more accurate answer**. Teammates never like each other's comments and never post "agree + tip" replies:
-     - **MORE ACCURATE COMMENT**: The teammate's comment missed or got wrong the main question, and this agent's notes hold the correct answer.
-     - **CORRECTING REPLY**: The comment is mostly right but one fact is wrong or missing; a short threaded reply adds just that fact.
-     - **SKIP** (the default): The comment is accurate and sufficient, or the notes add nothing more precise.
-   - **Comments from real group members** (not our agents) are handled as before: a better comment, a like, a like + threaded reply, or skip.
-
-   Give each agent its own `knowledge_file` if you want them to know different things; with the same notes a second agent will almost always skip.
-
-   The diagram below predates this rule: its LIKE and LIKE + THREADED REPLY branches now apply only to comments from real group members.
+Automated, multi-agent assistant that monitors Facebook Groups for travel/business leads, filters out already-scanned posts using incremental scrolling, drafts context-aware replies via local (Ollama) or cloud LLMs, coordinates safely across multiple agent accounts, and logs everything in SQLite.
 
 ---
 
-## Architecture & Workflows
+## Key Features
 
-```mermaid
-flowchart TD
-    A["Post Scanned from Group Feed"] --> B{"Existing comment present?"}
-    
-    B -- "No (New Post)" --> C["Primary Agent (Round-Robin)\nDrafts helpful answer based on knowledge.md"]
-    C --> D["Approved & Posted on Facebook"]
-    
-    B -- "Yes (Primary or FB Comment exists)" --> F["Next Agent AI Evaluation\n(Post + Existing comment + Replies)"]
-    D --> F
-    F --> G{"AI Collaboration Decision"}
-    
-    G -- "Can write clearly better answer" --> H1["Action: BETTER COMMENT\nPosts superior standalone comment"]
-    G -- "Good answer + extra tip" --> H2["Action: LIKE + THREADED REPLY\nLikes comment & replies underneath"]
-    G -- "Existing answer is complete" --> H3["Action: LIKE\nLikes existing comment only"]
-    G -- "No value add needed" --> J["Action: SKIP\nIgnored to prevent spam"]
-    
-    H1 --> K["Execute after natural delay (anchored to live post time)"]
-    H2 --> K
-    H3 --> K
-```
+- **Interactive Multi-Agent Launcher (`run_agents.py` / `run_agents.bat`)**: Prompts *"Kitne agents run karne hain?"* — enter `2` (or any number `N`) to automatically spin up `agent_1..agent_N`, check Facebook logins, shard groups evenly across agents, and run parallel Chrome workers.
+- **100+ Group Scaling & Auto-Sharding**: Load large group lists from `config.yaml` or an external `groups.txt` (`groups_file`), automatically distributed evenly across all active agents (`shard_groups: true`).
+- **Isolated Chrome Profiles & Proxies**: Each agent gets its own persistent Chrome profile under `data/profiles/<agent_id>/` and optional dedicated HTTP/SOCKS proxy.
+- **Duplicate Prevention (SQLite WAL)**: Shared SQLite database (`data/fbbot.db`) in WAL mode uses atomic `claim_post` locks so multiple agents never double-comment on the same post.
+- **Incremental Early-Stop Scraping**: Remembers previously seen posts and stops scrolling early on repeat scans instead of re-scanning the entire feed every time.
+- **Smart Collaboration & Accuracy**:
+  - **External Group Members**: Evaluates whether to `comment`, `like`, `reply`, `like_and_reply`, or `skip`.
+  - **Peer Agents (Teammates)**: Recognizes comments by configured teammate accounts to avoid redundant or conflicting replies.
 
 ---
 
-## Quick Setup
+## Quick Setup (Windows / Linux / macOS)
 
-### 1. Setup Environment
-```bash
-# Activate virtual environment
-.\.venv\Scripts\activate
+### 1. Create Virtual Environment & Install Dependencies
 
-# Install requirements
-pip install -r requirements.txt
+**Windows (PowerShell):**
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-### 2. Configure Configuration & Secrets
-1. Copy `config.example.yaml` to `config.yaml`:
-   ```bash
-   cp config.example.yaml config.yaml
-   ```
-2. Set your groups, destination, and define your agents:
-   ```yaml
-   groups:
-     - https://www.facebook.com/groups/YOUR_GROUP_ID
+**Linux / macOS:**
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+```
 
-   destination: "Lahore, Pakistan"
+Ensure Google Chrome is installed (or install Playwright's Chromium binary via `playwright install chromium` if not using system Chrome).
 
-   agents:
-     agent_1:
-       name: "Ali (Food & Living)"
-       persona: "a friendly local who knows street food and budget stays"
-       browser_channel: chrome
-       post:
-         auto_post: false
-         auto_post_min_confidence: high
-         max_per_run: 5
-         max_per_day: 15
+### 2. Configure `config.yaml` and Groups
 
-     agent_2:
-       name: "Hamza (Culture & Sights)"
-       persona: "a local architecture enthusiast who loves historical sights"
-       browser_channel: chrome
-       post:
-         auto_post: false
-         auto_post_min_confidence: high
-         max_per_run: 5
-         max_per_day: 15
-       collaboration:
-         min_delay_after_primary_mins: 15
-         allow_like: true
-         allow_reply: true
-         allow_like_and_reply: true
-         allow_better_comment: true
-   ```
-3. Copy `.env.example` to `.env` and fill in your API key (`DASHSCOPE_API_KEY` for Qwen or `ANTHROPIC_API_KEY` for Claude).
+Copy the example config and customize it:
+```powershell
+copy config.example.yaml config.yaml
+```
+
+Key settings in `config.yaml`:
+- `destination`: Target destination/domain context (e.g., `"Dubai, UAE"`).
+- `groups` or `groups_file`: Add Facebook Group URLs inline or point `groups_file: "groups.txt"` for 100+ groups (one URL per line).
+- `shard_groups: true`: Automatically splits global groups evenly across active agents.
+- `llm`: Choose local Ollama (e.g. `qwen2.5-coder:7b` at `http://localhost:11434/v1`) or a cloud provider (`openai` / `anthropic`) via `.env` API keys.
+- `agents`: Define `agent_1`, `agent_2`, ... with optional per-agent `proxy`, `persona`, `channel`, or custom `groups`.
+
+### 3. Log In Each Facebook Account Once
+
+Run login per agent to save Facebook session cookies in `data/profiles/<agent_id>/`:
+```powershell
+.\.venv\Scripts\python.exe bot.py login --agent agent_1
+.\.venv\Scripts\python.exe bot.py login --agent agent_2
+```
+*(Or let `run_agents.py` detect missing logins and open the browser login flow automatically.)*
 
 ---
 
-## Daily Commands
+## Running Agents Interactively (Recommended)
 
-### Login to Facebook Accounts
-Each agent maintains its own isolated Chrome profile (`data/profiles/<agent_id>/`):
-```bash
-python bot.py login --agent agent_1   # Log in to Account 1
-python bot.py login --agent agent_2   # Log in to Account 2
+Use the interactive launcher if you want to choose the number of agents at runtime (for example, typing `2` runs `agent_1` and `agent_2` automatically even if `config.yaml` only lists `agent_1`).
+
+**Windows (double-click or run in PowerShell/CMD):**
+```powershell
+.\run_agents.bat
 ```
 
-### Scan & Coordinate Actions
-Scans target groups (automatically sharded evenly across agents), uses early-stop scrolling when already-seen posts appear, and runs peer checks across teammates:
-```bash
-python bot.py scan                  # scan all sharded groups across agents
-python bot.py scan --workers 4      # run 4 agent browsers in parallel (for 100+ groups)
-python bot.py scan --agent agent_1  # scan only agent_1's shard
+**Or directly with Python:**
+```powershell
+.\.venv\Scripts\python.exe run_agents.py
 ```
 
-### Review Queue
-Interactively approve, edit, or skip pending comments, threaded replies, and likes:
-```bash
-python bot.py review
+### Interactive Prompts Flow
+1. **Agent Count**: `Kitne agents run karne hain? (How many agents?)` — enter `2` (or `N`). If `N` exceeds the agents currently in `config.yaml`, the launcher dynamically expands `agent_1..agent_N` (and optionally saves them to `config.yaml`).
+2. **Facebook Login Check**: Checks `data/profiles/<agent_id>/` for saved session cookies and offers to launch `login` for any missing agent.
+3. **Action Mode**:
+   - `[1]` `run` — Scan groups, draft comments, and post
+   - `[2]` `scan` — Scan groups and draft actions only
+   - `[3]` `review` — Interactively review/approve queued actions
+   - `[4]` `post-dry` — Dry-run posting without clicking Submit
+   - `[5]` `post` — Post previously approved/queued actions
+   - `[6]` `loop` — Continuous monitoring loop on an interval
+   - `[7]` `status` — Show agent, group shard, and database status
+4. **Parallel Chrome Workers**: Choose how many Chrome browser instances run concurrently (`1` to `N`).
+
+### Non-Interactive Launcher Usage
+You can also pass flags directly to `run_agents.py`:
+```powershell
+.\.venv\Scripts\python.exe run_agents.py --count 2 --mode scan --workers 2
+.\.venv\Scripts\python.exe run_agents.py --count 4 --mode loop --workers 4 --minutes 15
+.\.venv\Scripts\python.exe run_agents.py --count 2 --mode status --skip-login-check
 ```
 
-### Post Approved Actions
-Executes comments, likes, and replies whose scheduled time has arrived (parallel per agent):
-```bash
-python bot.py post                  # execute due actions across all agents in parallel
-python bot.py post --workers 4      # run up to 4 agent browsers simultaneously
-python bot.py post --agent agent_1  # process actions for specific agent
-python bot.py post --dry-run        # test without typing or clicking
-```
+Available flags:
+- `--count N`: Number of agents (`agent_1..agent_N`)
+- `--mode {run,scan,review,post-dry,post,loop,status}`: Execution mode
+- `--workers W`: Parallel Chrome worker count
+- `--minutes M`: Loop interval in minutes (used with `--mode loop`)
+- `--debug`: Keep Chrome visible / verbose debug logging
+- `--skip-login-check`: Skip interactive profile login prompts
 
-### Scaling to 100+ Groups
-1. Put all group URLs in `groups.txt` (see [groups.example.txt](file:///E:/ebizz/fbagent/groups.example.txt)) and set `groups_file: groups.txt` in `config.yaml`.
-2. Define 4–6 agents under `agents:` — with `shard_groups: true` (default), 100+ groups split automatically (~20 groups per agent) so no single Facebook account hits rate limits.
-3. Optional: assign per-agent `proxy: "http://user:pass@host:port"` to keep accounts on separate residential IPs.
-4. Set `scan.max_parallel_agents` / `post.max_parallel_agents` (or `--workers N`) based on RAM (~2–4 workers for 8–16 GB RAM).
-5. Use a fast LLM (`qwen-plus`, `gpt-4o-mini`, or GPU-backed Ollama) so 100+ groups finish quickly.
+---
 
-### Run Full Cycle or Hourly Loop
-```bash
-python bot.py run                # 1 scan + post cycle
-python bot.py loop --minutes 60  # Continuous hourly loop
-# Windows Task Scheduler: scripts/hourly.ps1
-# macOS launchd: scripts/hourly.sh + scripts/com.fbbot.hourly.plist
-```
+## Full CLI Reference (`bot.py`)
 
-### Status & History
-```bash
-python bot.py status             # Activity per agent, ready actions, pending review
-python bot.py history            # View recent comment logs
-```
+Run commands directly with `.\.venv\Scripts\python.exe bot.py <command>` (or `python bot.py <command>`):
 
-### Test AI Brain Offline
-```bash
-# Test primary reply:
-python bot.py try "Coming to Lahore next week, where should I eat?" --agent agent_1
+| Command | Description | Key Flags |
+|---|---|---|
+| `login` | Open Chrome to sign in and save cookies | `--agent agent_1` |
+| `scan` | Scan assigned groups and draft leads | `--count N`, `--agents a1,a2`, `--workers W`, `--all-groups`, `--debug` |
+| `review` | Interactively inspect/approve drafted actions | — |
+| `post` | Execute due actions (comment/like/reply) | `--count N`, `--agents a1,a2`, `--workers W`, `--dry-run` |
+| `run` | Full cycle: scan + post | `--count N`, `--agents a1,a2`, `--workers W`, `--dry-run`, `--debug` |
+| `loop` | Repeat scan+post continuously | `--minutes 15`, `--count N`, `--agents a1,a2`, `--workers W` |
+| `status` | Show agent assignments and DB metrics | `--count N`, `--agents a1,a2` |
+| `history` | View/export past activity | — |
+| `try` | Test drafting on sample text/post | — |
 
-# Test collaboration on an existing comment:
-python bot.py try "Coming to Lahore next week, where should I eat?" --agent agent_2 --existing-comment "Try Waris Nihari in Anarkali!" --primary-name "Ali"
+Examples:
+```powershell
+# Run 2 agents cleanly with sharded groups
+.\.venv\Scripts\python.exe bot.py run --count 2 --workers 2
+
+# Run specific agents by name
+.\.venv\Scripts\python.exe bot.py scan --agents agent_1,agent_3 --workers 2
+
+# Check how groups are sharded across 3 agents
+.\.venv\Scripts\python.exe bot.py status --count 3
 ```
 
 ---
 
-## Safety & Anti-Ban Features
-- **Isolated User Profiles**: Separate browser data and cookies for each agent account.
-- **Natural Time Gaps**: Configurable delays (e.g. 15-45 minutes) between primary comment and secondary reactions.
-- **No Direct Paste**: Uses human typing delays (35ms per keystroke).
-- **Anti-Messenger Protection**: Automatically avoids Facebook chat and messenger dialogs.
-- **Daily Caps**: Enforces strict `max_per_run` and `max_per_day` per account.
+## Scaling to 100+ Groups & 24/7 Deployment
+
+1. **Spread Groups Across Agents**: Avoid putting 100+ groups on a single Facebook account. Create multiple agents (`agent_1..agent_5`) so each account handles ~20–25 groups with separate Chrome profiles and proxies (`proxy` field per agent).
+2. **Use `groups.txt`**: Put all group URLs in `groups.txt` (one URL per line) and set `groups_file: "groups.txt"` in `config.yaml`.
+3. **LLM Throughput**: Local Ollama works well for 1–2 sequential agents on CPU/GPU; for 4+ parallel Chrome workers on a lightweight VPS/AWS EC2 instance without a GPU, configure a fast cloud API endpoint in `.env` / `config.yaml`.
+4. **Scheduled / 24-7 Runs**:
+   - Use `bot.py loop --count N --workers W --minutes 15`, or
+   - Schedule periodic runs via `scripts/hourly.ps1` (Windows Task Scheduler) or `scripts/hourly.sh` (Linux cron / systemd).

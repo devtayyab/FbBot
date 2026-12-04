@@ -134,5 +134,62 @@ class MultiAgentCliTest(unittest.TestCase):
             self.assertTrue(all(r["agent_id"] == "agent_2" for r in pending))
 
 
+    def _run_scan(self, cfg, args):
+        scraped_by_agent: list[tuple[str, str]] = []
+
+        @contextmanager
+        def fake_browser(agent_cfg, agent_id="default", headless=None):
+            yield SimpleNamespace(agent_id=agent_id)
+
+        def fake_scrape(ctx, group_url, scrolls, debug=False, known_ids=None, stop_after_seen=3, agent_id=None):
+            scraped_by_agent.append((ctx.agent_id, group_url))
+            gid = group_url.rsplit("/", 1)[-1]
+            return [{
+                "post_id": f"post_{gid}",
+                "url": f"{group_url}/posts/post_{gid}",
+                "text": f"Question in {gid}?",
+                "author_name": "Visitor",
+                "author_id": f"u_{gid}",
+            }]
+
+        with (
+            patch.object(cli, "Store", lambda: Store(self.db_path)),
+            patch.object(cli, "_browser", fake_browser),
+            patch("fbbot.drafter.Drafter", FakeDrafter),
+            patch("fbbot.scraper.scrape_group", fake_scrape),
+            patch.object(cli, "_notify"),
+        ):
+            cli.cmd_scan(cfg, args)
+        return scraped_by_agent
+
+    def test_cmd_scan_count_expands_single_agent_config(self):
+        cfg = self._make_cfg()
+        cfg["agents"] = {"agent_1": cfg["agents"]["agent_1"]}
+        args = SimpleNamespace(agent=None, agents=None, count=2, all_groups=False, workers=2, debug=False)
+
+        scraped_by_agent = self._run_scan(cfg, args)
+
+        a1_groups = sorted(g for aid, g in scraped_by_agent if aid == "agent_1")
+        a2_groups = sorted(g for aid, g in scraped_by_agent if aid == "agent_2")
+        self.assertEqual(a1_groups, ["https://fb.com/groups/g1", "https://fb.com/groups/g3"])
+        self.assertEqual(a2_groups, ["https://fb.com/groups/g2", "https://fb.com/groups/g4"])
+
+        with Store(self.db_path) as s:
+            pending = s.pending_actions()
+            self.assertEqual({r["agent_id"] for r in pending}, {"agent_1", "agent_2"})
+            self.assertEqual(len(pending), 4)
+
+    def test_cmd_scan_agents_flag_filters_and_shards_subset(self):
+        cfg = self._make_cfg()
+        cfg["agents"]["agent_3"] = {"name": "Zain", "post": {"auto_post": False}}
+        args = SimpleNamespace(agent=None, agents="agent_1,agent_3", count=None, all_groups=False, workers=2, debug=False)
+
+        scraped_by_agent = self._run_scan(cfg, args)
+
+        seen_agents = {aid for aid, _ in scraped_by_agent}
+        self.assertEqual(seen_agents, {"agent_1", "agent_3"})
+        self.assertEqual({g for _, g in scraped_by_agent}, set(cfg["groups"]))
+
+
 if __name__ == "__main__":
     unittest.main()

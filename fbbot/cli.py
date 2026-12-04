@@ -15,7 +15,7 @@ import time
 import webbrowser
 
 from .browser import NotLoggedIn, open_browser
-from .config import HISTORY_CSV, get_agent_config, get_agents, load_config
+from .config import HISTORY_CSV, expand_agents_to_count, get_agent_config, get_agents, load_config
 from .store import Store
 
 CONFIDENCE_RANK = {"low": 0, "medium": 1, "high": 2}
@@ -45,6 +45,33 @@ def _notify(message: str) -> None:
         )
     except Exception:
         pass
+
+
+def _resolve_agents(cfg: dict, args) -> tuple[dict[str, dict], list[str]]:
+    """Resolve active agent configs and IDs from --agent, --agents, or --count."""
+    count = getattr(args, "count", None)
+    forced_agent = getattr(args, "agent", None)
+    agents_csv = getattr(args, "agents", None)
+
+    working_cfg = expand_agents_to_count(cfg, int(count)) if count else cfg
+    all_agents = get_agents(working_cfg)
+    available_ids = list(all_agents.keys())
+
+    if forced_agent:
+        if forced_agent not in all_agents:
+            raise SystemExit(f"Unknown agent '{forced_agent}'. Configured agents: {', '.join(available_ids)}")
+        return all_agents, [forced_agent]
+
+    if agents_csv:
+        chosen = [a.strip() for a in str(agents_csv).split(",") if a.strip()]
+        unknown = [a for a in chosen if a not in all_agents]
+        if unknown:
+            raise SystemExit(f"Unknown agent(s) {unknown}. Configured agents: {', '.join(available_ids)}")
+        if not chosen:
+            raise SystemExit("Provide at least one agent ID with --agents.")
+        return get_agents(working_cfg, active_ids=chosen), chosen
+
+    return all_agents, available_ids
 
 
 def _coordinate_post(
@@ -395,13 +422,8 @@ def _scan_agent_worker(
 def cmd_scan(cfg: dict, args) -> None:
     from .drafter import Drafter
 
-    agents = get_agents(cfg)
-    agent_ids = list(agents.keys())
+    agents, target_ids = _resolve_agents(cfg, args)
     forced_agent = getattr(args, "agent", None)
-    if forced_agent and forced_agent not in agents:
-        raise SystemExit(f"Unknown agent '{forced_agent}'. Configured agents: {', '.join(agent_ids)}")
-
-    target_ids = [forced_agent] if forced_agent else agent_ids
     all_groups_flag = getattr(args, "all_groups", False)
     workers_arg = getattr(args, "workers", None)
     workers = int(workers_arg if workers_arg is not None else cfg["scan"].get("max_parallel_agents", 2))
@@ -669,11 +691,8 @@ def _post_agent_worker(agent_id: str, agent_cfg: dict, dry_run: bool) -> tuple[i
 
 
 def _post_multi(cfg: dict, args, store: Store) -> None:
-    agents = get_agents(cfg)
+    agents, agents_to_run = _resolve_agents(cfg, args)
     target_agent = getattr(args, "agent", None)
-    if target_agent and target_agent not in agents:
-        raise SystemExit(f"Unknown agent '{target_agent}'. Configured agents: {', '.join(agents.keys())}")
-    agents_to_run = [target_agent] if target_agent else list(agents.keys())
 
     workers_arg = getattr(args, "workers", None)
     workers = int(workers_arg if workers_arg is not None else cfg["post"].get("max_parallel_agents", 2))
@@ -797,7 +816,7 @@ def cmd_loop(cfg: dict, args) -> None:
 
 def cmd_status(cfg: dict, args) -> None:
     with Store() as store:
-        agents = get_agents(cfg)
+        agents, _ = _resolve_agents(cfg, args)
         total_groups = len({u for a in agents.values() for u in (a.get("groups") or [])})
         print("=== Facebook Bot Swarm Status ===")
         print(f"Configured Agents: {len(agents)} ({', '.join(agents.keys())}) | Total Unique Groups: {total_groups}")
@@ -879,6 +898,8 @@ def main(argv: list[str] | None = None) -> None:
 
     p_scan = sub.add_parser("scan", help="find new posts and coordinate drafts across sharded agents")
     p_scan.add_argument("--agent", help="run scan for one specific agent only")
+    p_scan.add_argument("--agents", help="comma-separated agent IDs to run (e.g. agent_1,agent_2)")
+    p_scan.add_argument("--count", type=int, help="number of agents to run (e.g. --count 2)")
     p_scan.add_argument("--all-groups", action="store_true", help="with --agent, scan all global groups instead of just its shard")
     p_scan.add_argument("--workers", type=int, help="number of parallel agent browsers during scan")
     p_scan.add_argument("--debug", action="store_true", help="save raw Facebook data to data/debug/")
@@ -888,11 +909,15 @@ def main(argv: list[str] | None = None) -> None:
 
     p_post = sub.add_parser("post", help="post approved comments, likes and replies")
     p_post.add_argument("--agent", help="only execute actions for this specific agent")
+    p_post.add_argument("--agents", help="comma-separated agent IDs to run (e.g. agent_1,agent_2)")
+    p_post.add_argument("--count", type=int, help="number of agents to run (e.g. --count 2)")
     p_post.add_argument("--workers", type=int, help="number of parallel agent browsers during post")
     p_post.add_argument("--dry-run", action="store_true", help="open posts and find buttons, do not click or type")
 
     p_run = sub.add_parser("run", help="scan, coordinate, then execute actions")
     p_run.add_argument("--agent", help="run cycle for one specific agent only")
+    p_run.add_argument("--agents", help="comma-separated agent IDs to run (e.g. agent_1,agent_2)")
+    p_run.add_argument("--count", type=int, help="number of agents to run (e.g. --count 2)")
     p_run.add_argument("--all-groups", action="store_true")
     p_run.add_argument("--workers", type=int, help="number of parallel agent browsers")
     p_run.add_argument("--debug", action="store_true")
@@ -900,11 +925,15 @@ def main(argv: list[str] | None = None) -> None:
 
     p_loop = sub.add_parser("loop", help="run every N minutes in this terminal")
     p_loop.add_argument("--minutes", type=int, default=60)
+    p_loop.add_argument("--agents", help="comma-separated agent IDs to run")
+    p_loop.add_argument("--count", type=int, help="number of agents to run (e.g. --count 2)")
     p_loop.add_argument("--workers", type=int, help="number of parallel agent browsers")
     p_loop.add_argument("--debug", action="store_true")
     p_loop.add_argument("--dry-run", action="store_true")
 
-    sub.add_parser("status", help="show counts, agent activities, groups and recent failures")
+    p_status = sub.add_parser("status", help="show counts, agent activities, groups and recent failures")
+    p_status.add_argument("--agents", help="comma-separated agent IDs to inspect")
+    p_status.add_argument("--count", type=int, help="preview sharding for N agents")
 
     p_hist = sub.add_parser("history", help="list posts commented on and update CSV")
     p_hist.add_argument("--limit", type=int, default=20)
