@@ -36,6 +36,15 @@ llm:
 persona: "a friendly local who has lived here for years and likes helping visitors"
 browser_channel: chrome
 proxy: ""                  # optional default proxy e.g. http://user:pass@host:port
+promotion:
+  website_url: ""          # optional tourism website link included in replies
+  website_name: ""         # optional site/brand name
+  include_link: always     # always | natural | off
+  tourism_mode: true       # target all tourism/travel-related posts
+training:
+  enabled: true
+  auto_capture: true
+  dataset_path: data/training_dataset.jsonl
 post:
   auto_post: false
   auto_post_min_confidence: high   # high | medium | low

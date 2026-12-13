@@ -117,12 +117,18 @@ Run commands directly with `.\.venv\Scripts\python.exe bot.py <command>` (or `py
 | `post` | Execute due actions (comment/like/reply) | `--count N`, `--agents a1,a2`, `--workers W`, `--dry-run` |
 | `run` | Full cycle: scan + post | `--count N`, `--agents a1,a2`, `--workers W`, `--dry-run`, `--debug` |
 | `loop` | Repeat scan+post continuously | `--minutes 15`, `--count N`, `--agents a1,a2`, `--workers W` |
+| `dashboard` | Web UI for live comments, groups, website link & training | `--host 127.0.0.1`, `--port 8080`, `--no-browser` |
 | `status` | Show agent assignments and DB metrics | `--count N`, `--agents a1,a2` |
 | `history` | View/export past activity | — |
 | `try` | Test drafting on sample text/post | — |
 
 Examples:
 ```powershell
+# Open the Web Dashboard (live feed, + Add Groups, Website Link, Training & Start/Stop)
+.\start_dashboard.bat
+# Or via Python:
+.\.venv\Scripts\python.exe bot.py dashboard
+
 # Run 2 agents cleanly with sharded groups
 .\.venv\Scripts\python.exe bot.py run --count 2 --workers 2
 
@@ -132,6 +138,17 @@ Examples:
 # Check how groups are sharded across 3 agents
 .\.venv\Scripts\python.exe bot.py status --count 3
 ```
+
+---
+
+## Web Dashboard, Self-Training & Dynamic Groups
+
+Launch `.\start_dashboard.bat` (or `python bot.py dashboard`) to open `http://127.0.0.1:8080`:
+- **Live Monitoring**: See every scanned post, posted comment, clickable post URL, active agents, and live runner logs stored in SQLite (`data/bot.db`).
+- **Start / Stop Auto-Loop**: Run continuous morning/24-7 cycles straight from the browser (`Start Auto Loop` or `Run 1 Cycle`).
+- **Groups Manager**: Paste and add/remove Facebook group URLs without editing YAML manually; `loop` reloads new groups automatically on the next cycle.
+- **Tourism Website Link & Zero-Approval Auto-Post**: Set `promotion.website_url`, `include_link: always`, `tourism_mode: true`, and `post.auto_post: true` (`auto_post_min_confidence: low`) directly in **Website Link & Settings**.
+- **Continuous Self-Training**: Every live comment is captured in `training_examples` and exported to `data/training_dataset.jsonl`, while `👍 Good`, `👎 Avoid`, and `✏️ Edit & Learn` feedback immediately shapes future replies.
 
 ---
 

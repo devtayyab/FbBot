@@ -53,8 +53,22 @@ DEFAULTS: dict = {
         "effort": "low",  # claude only
         "max_reply_words": 40,
     },
+    "promotion": {
+        "website_url": "",         # Tourism website URL added to replies
+        "website_name": "",        # Optional brand/website label
+        "include_link": "always",  # always | natural | off
+        "tourism_mode": True,      # Reply to all tourism/travel-related posts automatically
+    },
+    "training": {
+        "enabled": True,
+        "auto_capture": True,
+        "max_good_examples": 4,
+        "max_avoid_rules": 3,
+        "dataset_path": "data/training_dataset.jsonl",
+    },
 }
 HISTORY_CSV = DATA / "comment_history.csv"
+TRAINING_DATASET_PATH = DATA / "training_dataset.jsonl"
 
 
 def _merge(base: dict, override: dict) -> dict:
@@ -174,6 +188,10 @@ def load_config(require_groups: bool = True, require_destination: bool | None = 
             raise SystemExit("Set 'destination' in config.yaml (the place visitors are coming to).")
 
     cfg["post"]["auto_post_min_confidence"] = _validate_confidence(cfg["post"]["auto_post_min_confidence"])
+    include_link = str(cfg.get("promotion", {}).get("include_link", "always")).strip().lower()
+    if include_link not in ("always", "natural", "off"):
+        raise SystemExit("promotion.include_link in config.yaml must be always, natural, or off.")
+    cfg["promotion"]["include_link"] = include_link
     parse_proxy(cfg.get("proxy"))
     for path in (DATA, DEBUG_DIR, LOG_DIR):
         path.mkdir(parents=True, exist_ok=True)
@@ -275,6 +293,8 @@ def get_agent_config(cfg: dict, agent_id: str, agent_ids: list[str] | None = Non
         "scan": scan_cfg,
         "post": post_cfg,
         "llm": _merge(base.get("llm", {}), agent_overrides.get("llm") or {}),
+        "promotion": _merge(base.get("promotion", {}), agent_overrides.get("promotion") or {}),
+        "training": copy.deepcopy(base.get("training", DEFAULTS["training"])),
         "collaboration": _merge({
             "min_delay_after_primary_mins": 15,
             "allow_like": True,
@@ -296,3 +316,168 @@ def load_knowledge(knowledge_file: str | pathlib.Path | None = None) -> str:
         return "(no local notes yet)"
     text = path.read_text(encoding="utf-8").strip()
     return text or "(no local notes yet)"
+
+
+def normalize_group_url(raw: str) -> str:
+    """Validate and normalize a Facebook group URL (/groups/... or /share/g/...)."""
+    text = str(raw or "").split(" #", 1)[0].strip()
+    if not text:
+        raise ValueError("Empty group URL.")
+    if "://" not in text:
+        text = f"https://{text}"
+    parts = urlsplit(text)
+    host = (parts.hostname or "").lower()
+    if host in ("facebook.com", "fb.com", "www.fb.com", "m.facebook.com", "mbasic.facebook.com", "web.facebook.com"):
+        host = "www.facebook.com"
+    if not host.endswith("facebook.com"):
+        raise ValueError(f"Not a Facebook URL: {raw!r}")
+    path = parts.path or ""
+    if not ("/groups/" in path or "/share/g/" in path):
+        raise ValueError(f"URL must point to a Facebook group (/groups/ or /share/g/): {raw!r}")
+    if not path.endswith("/"):
+        path = f"{path}/"
+    return urlunsplit(("https", host, path, "", ""))
+
+
+def load_raw_config(config_path: pathlib.Path = CONFIG_PATH) -> dict:
+    if not config_path.exists():
+        return {}
+    return yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+
+
+def save_raw_config(raw: dict, config_path: pathlib.Path = CONFIG_PATH) -> None:
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text(yaml.safe_dump(raw, sort_keys=False, allow_unicode=True), encoding="utf-8")
+
+
+def save_config_patch(patch: dict, config_path: pathlib.Path = CONFIG_PATH) -> dict:
+    """Persist updated settings sections (promotion, post, scan, destination, training) cleanly."""
+    raw = load_raw_config(config_path)
+    for key in ("destination", "persona"):
+        if key in patch and patch[key] is not None:
+            raw[key] = str(patch[key]).strip()
+
+    for section in ("promotion", "post", "scan", "training"):
+        if isinstance(patch.get(section), dict):
+            existing = raw.get(section) if isinstance(raw.get(section), dict) else {}
+            raw[section] = _merge(existing, patch[section])
+
+    # Keep per-agent post overrides aligned when global post settings are edited from the Dashboard.
+    if isinstance(patch.get("post"), dict) and isinstance(raw.get("agents"), dict):
+        for acfg in raw["agents"].values():
+            if isinstance(acfg, dict) and isinstance(acfg.get("post"), dict):
+                for pk, pv in patch["post"].items():
+                    if pk in acfg["post"]:
+                        acfg["post"][pk] = pv
+
+    save_raw_config(raw, config_path)
+    return _merge(DEFAULTS, raw)
+
+
+def _resolve_groups_file(raw: dict, base_dir: pathlib.Path) -> pathlib.Path | None:
+    gf = raw.get("groups_file")
+    if not gf:
+        return None
+    p = pathlib.Path(str(gf))
+    return p if p.is_absolute() else (base_dir / p)
+
+
+def add_group_urls(
+    raw_urls: list[str],
+    agent_id: str | None = None,
+    config_path: pathlib.Path = CONFIG_PATH,
+) -> dict:
+    """Validate and append one or more Facebook group URLs without duplicates."""
+    raw = load_raw_config(config_path)
+    base_dir = config_path.parent
+    groups_file_path = None if agent_id else _resolve_groups_file(raw, base_dir)
+
+    existing = _load_groups_source(raw.get("groups"), groups_file_path)
+    if agent_id and isinstance(raw.get("agents"), dict) and isinstance(raw["agents"].get(agent_id), dict):
+        ag = raw["agents"][agent_id]
+        existing = _load_groups_source(ag.get("groups"), _resolve_groups_file(ag, base_dir))
+
+    seen = {u.rstrip("/") for u in existing}
+    added: list[str] = []
+    skipped: list[str] = []
+    invalid: list[dict[str, str]] = []
+
+    for item in raw_urls:
+        text = str(item or "").strip()
+        if not text or text.startswith("#"):
+            continue
+        try:
+            norm = normalize_group_url(text)
+        except ValueError as exc:
+            invalid.append({"input": text, "error": str(exc)})
+            continue
+        if norm.rstrip("/") in seen:
+            skipped.append(norm)
+            continue
+        seen.add(norm.rstrip("/"))
+        added.append(norm)
+
+    if added:
+        if agent_id and isinstance(raw.get("agents"), dict):
+            ag = raw["agents"].setdefault(agent_id, {})
+            ag["groups"] = list(ag.get("groups") or []) + added
+            save_raw_config(raw, config_path)
+        elif groups_file_path:
+            groups_file_path.parent.mkdir(parents=True, exist_ok=True)
+            cur = groups_file_path.read_text(encoding="utf-8") if groups_file_path.exists() else ""
+            sep = "" if (not cur or cur.endswith("\n")) else "\n"
+            groups_file_path.write_text(cur + sep + "\n".join(added) + "\n", encoding="utf-8")
+        else:
+            raw["groups"] = list(raw.get("groups") or []) + added
+            save_raw_config(raw, config_path)
+
+    all_groups = _load_groups_source(
+        load_raw_config(config_path).get("groups"),
+        _resolve_groups_file(load_raw_config(config_path), base_dir),
+    )
+    return {"added": added, "skipped": skipped, "invalid": invalid, "groups": all_groups}
+
+
+def remove_group_url(target_url: str, config_path: pathlib.Path = CONFIG_PATH) -> bool:
+    """Remove a Facebook group URL from config.yaml / groups_file."""
+    norm_target = str(target_url or "").strip().rstrip("/")
+    if not norm_target:
+        return False
+    raw = load_raw_config(config_path)
+    changed = False
+
+    def _matches(candidate: str) -> bool:
+        c = candidate.strip().rstrip("/")
+        if c == norm_target:
+            return True
+        try:
+            return normalize_group_url(c).rstrip("/") == normalize_group_url(norm_target).rstrip("/")
+        except ValueError:
+            return False
+
+    if isinstance(raw.get("groups"), list):
+        kept = [g for g in raw["groups"] if not _matches(str(g))]
+        if len(kept) != len(raw["groups"]):
+            raw["groups"] = kept
+            changed = True
+
+    if isinstance(raw.get("agents"), dict):
+        for acfg in raw["agents"].values():
+            if isinstance(acfg, dict) and isinstance(acfg.get("groups"), list):
+                kept = [g for g in acfg["groups"] if not _matches(str(g))]
+                if len(kept) != len(acfg["groups"]):
+                    acfg["groups"] = kept
+                    changed = True
+
+    if changed:
+        save_raw_config(raw, config_path)
+
+    groups_file_path = _resolve_groups_file(raw, config_path.parent)
+    if groups_file_path and groups_file_path.exists():
+        lines = groups_file_path.read_text(encoding="utf-8").splitlines()
+        new_lines = [ln for ln in lines if not (ln.strip() and not ln.strip().startswith("#") and _matches(ln.split(" #", 1)[0]))]
+        if len(new_lines) != len(lines):
+            groups_file_path.write_text("\n".join(new_lines) + ("\n" if new_lines else ""), encoding="utf-8")
+            changed = True
+
+    return changed

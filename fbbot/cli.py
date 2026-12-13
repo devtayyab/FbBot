@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import datetime as dt
+import pathlib
 import random
 import subprocess
 import sys
@@ -15,7 +16,15 @@ import time
 import webbrowser
 
 from .browser import NotLoggedIn, open_browser
-from .config import HISTORY_CSV, expand_agents_to_count, get_agent_config, get_agents, load_config
+from .config import (
+    HISTORY_CSV,
+    ROOT,
+    TRAINING_DATASET_PATH,
+    expand_agents_to_count,
+    get_agent_config,
+    get_agents,
+    load_config,
+)
 from .store import Store
 
 CONFIDENCE_RANK = {"low": 0, "medium": 1, "high": 2}
@@ -379,6 +388,7 @@ def _scan_agent_worker(
     stop_after_seen = int(agent_cfg["scan"].get("stop_after_seen", 3))
 
     with Store() as store, _browser(agent_cfg, agent_id=agent_id) as ctx:
+        drafter.store = store
         for idx, group_url in enumerate(groups, 1):
             _log(f"[{agent_id}] Scanning ({idx}/{len(groups)}): {group_url}")
             try:
@@ -490,6 +500,8 @@ def cmd_scan(cfg: dict, args) -> None:
     # Peer coordination pass across all agents (teammates with different knowledge_file check accuracy)
     coordinated_actions = 0
     with Store() as store:
+        for d in drafters.values():
+            d.store = store
         if len(agents) > 1:
             for row in store.posts_ready_for_collaboration():
                 primary_info = store.get_primary_comment(row["post_id"], include_pending=False)
@@ -675,6 +687,21 @@ def _post_agent_worker(agent_id: str, agent_cfg: dict, dry_run: bool) -> tuple[i
                         executed += 1
                         if action_type == "comment":
                             newly_posted_primary.append(act["post_id"])
+                        if (
+                            agent_cfg.get("training", {}).get("auto_capture", True)
+                            and action_type in ("comment", "reply", "like_and_reply")
+                            and act["content"]
+                        ):
+                            store.record_training_example(
+                                post_text=act["post_text"] or "",
+                                reply_text=act["content"],
+                                rating="good",
+                                source="auto_posted",
+                                feedback_note="Auto-captured from posted comment",
+                                post_id=act["post_id"],
+                                agent_id=agent_id,
+                                overwrite_human=False,
+                            )
                         _log(f"  [{agent_id}] Success")
                 except PostUnverified as exc:
                     if not dry_run:
@@ -739,6 +766,14 @@ def _post_multi(cfg: dict, args, store: Store) -> None:
 
     if not args.dry_run:
         store.export_history(HISTORY_CSV)
+        if cfg.get("training", {}).get("enabled", True):
+            raw_ds = cfg.get("training", {}).get("dataset_path")
+            if raw_ds:
+                p = pathlib.Path(str(raw_ds))
+                ds_path = p if p.is_absolute() else (ROOT / p)
+            else:
+                ds_path = TRAINING_DATASET_PATH
+            store.export_training_jsonl(ds_path, destination=cfg.get("destination") or "Dubai, UAE")
 
 
 def _coordinate_after_post(agents: dict[str, dict], store: Store, post_ids: list[str]) -> None:
@@ -746,6 +781,8 @@ def _coordinate_after_post(agents: dict[str, dict], store: Store, post_ids: list
     from .drafter import Drafter
 
     drafters = {aid: Drafter(acfg) for aid, acfg in agents.items()}
+    for d in drafters.values():
+        d.store = store
     total_planned = 0
     for post_id in set(post_ids):
         post = store.get_post(post_id)
@@ -802,16 +839,28 @@ def cmd_run(cfg: dict, args) -> None:
 
 
 def cmd_loop(cfg: dict, args) -> None:
-    """Keep running `run` every N minutes until you press Ctrl+C."""
+    """Keep running `run` every N minutes until you press Ctrl+C (reloading config.yaml each cycle)."""
     while True:
         try:
-            cmd_run(cfg, args)
+            fresh_cfg = load_config(require_groups=True, require_destination=True)
+            cmd_run(fresh_cfg, args)
         except NotLoggedIn:
             raise
         except Exception as exc:
             print(f"Cycle failed: {exc!r}")
         print(f"Next run in {args.minutes} minutes.\n")
         time.sleep(args.minutes * 60)
+
+
+def cmd_dashboard(cfg: dict, args) -> None:
+    """Launch the local web dashboard for monitoring, groups, website link, and training."""
+    from .dashboard import serve_dashboard
+
+    serve_dashboard(
+        host=getattr(args, "host", "127.0.0.1"),
+        port=int(getattr(args, "port", 8080)),
+        open_browser=not bool(getattr(args, "no_browser", False)),
+    )
 
 
 def cmd_status(cfg: dict, args) -> None:
@@ -874,19 +923,21 @@ def cmd_try(cfg: dict, args) -> None:
         raise SystemExit(f"Unknown agent '{agent_id}'. Configured agents: {', '.join(agents.keys())}")
     drafter = Drafter(agents[agent_id])
 
-    if args.existing_comment:
-        print(f"Testing collaborative reaction for agent '{agent_id}'...")
-        collab = drafter.analyze_collaboration(
-            post_text=args.text,
-            primary_comment=args.existing_comment,
-            primary_agent_name=args.primary_name or "Ali",
-            peer=args.peer,
-        )
-        print(collab.model_dump_json(indent=2) if collab else "Declined.")
-    else:
-        print(f"Testing primary drafting for agent '{agent_id}'...")
-        analysis = drafter.analyze(args.text)
-        print(analysis.model_dump_json(indent=2) if analysis else "Declined.")
+    with Store() as store:
+        drafter.store = store
+        if args.existing_comment:
+            print(f"Testing collaborative reaction for agent '{agent_id}'...")
+            collab = drafter.analyze_collaboration(
+                post_text=args.text,
+                primary_comment=args.existing_comment,
+                primary_agent_name=args.primary_name or "Ali",
+                peer=args.peer,
+            )
+            print(collab.model_dump_json(indent=2) if collab else "Declined.")
+        else:
+            print(f"Testing primary drafting for agent '{agent_id}'...")
+            analysis = drafter.analyze(args.text)
+            print(analysis.model_dump_json(indent=2) if analysis else "Declined.")
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -934,6 +985,11 @@ def main(argv: list[str] | None = None) -> None:
     p_status = sub.add_parser("status", help="show counts, agent activities, groups and recent failures")
     p_status.add_argument("--agents", help="comma-separated agent IDs to inspect")
     p_status.add_argument("--count", type=int, help="preview sharding for N agents")
+
+    p_dash = sub.add_parser("dashboard", help="open web dashboard for live monitoring, groups, website link, and training")
+    p_dash.add_argument("--host", default="127.0.0.1", help="bind host (default: 127.0.0.1)")
+    p_dash.add_argument("--port", type=int, default=8080, help="bind port (default: 8080)")
+    p_dash.add_argument("--no-browser", action="store_true", help="do not auto-open browser window")
 
     p_hist = sub.add_parser("history", help="list posts commented on and update CSV")
     p_hist.add_argument("--limit", type=int, default=20)

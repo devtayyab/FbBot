@@ -190,6 +190,51 @@ class MultiAgentCliTest(unittest.TestCase):
         self.assertEqual(seen_agents, {"agent_1", "agent_3"})
         self.assertEqual({g for _, g in scraped_by_agent}, set(cfg["groups"]))
 
+    def test_cmd_post_auto_captures_training_and_exports_jsonl(self):
+        cfg = self._make_cfg()
+        with tempfile.TemporaryDirectory() as tmp:
+            ds_path = pathlib.Path(tmp) / "train.jsonl"
+            hist_path = pathlib.Path(tmp) / "history.csv"
+            cfg["training"] = {"enabled": True, "auto_capture": True, "dataset_path": str(ds_path)}
+            cfg["agents"] = {"agent_1": {"name": "Ali", "post": {"auto_post": True}}}
+
+            with Store(self.db_path) as s:
+                s.add_post(
+                    {"post_id": "p999", "url": "https://fb.com/groups/g1/posts/999", "text": "Best tour in Dubai?"},
+                    "https://fb.com/groups/g1",
+                    "approved",
+                )
+                s.add_action(
+                    post_id="p999",
+                    agent_id="agent_1",
+                    action_type="comment",
+                    content="Try desert safari! Details: https://tours.example.com",
+                    confidence="high",
+                    status="approved",
+                    approved_by="auto",
+                )
+
+            @contextmanager
+            def fake_browser(agent_cfg, agent_id="default", headless=None):
+                yield SimpleNamespace(agent_id=agent_id)
+
+            args = SimpleNamespace(agent=None, agents="agent_1", count=None, workers=1, dry_run=False)
+            with (
+                patch.object(cli, "Store", lambda: Store(self.db_path)),
+                patch.object(cli, "_browser", fake_browser),
+                patch.object(cli, "HISTORY_CSV", hist_path),
+                patch("fbbot.poster.post_comment"),
+            ):
+                cli.cmd_post(cfg, args)
+
+            with Store(self.db_path) as s:
+                examples = s.list_training_examples()
+                self.assertEqual(len(examples), 1)
+                self.assertEqual(examples[0]["source"], "auto_posted")
+                self.assertIn("https://tours.example.com", examples[0]["reply_text"])
+            self.assertTrue(ds_path.exists())
+            self.assertIn("https://tours.example.com", ds_path.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

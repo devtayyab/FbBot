@@ -185,6 +185,52 @@ class StoreMultiAgentTest(unittest.TestCase):
         self.assertEqual(sum(wins), 25)
         self.assertEqual(len(self.store.known_post_ids()), 25)
 
+    def test_training_examples_human_priority_and_jsonl_export(self):
+        post = {"post_id": "p500", "url": "https://fb.com/g/posts/500", "text": "Best desert safari in Dubai?"}
+        self.store.add_post(post, "https://fb.com/g", "posted")
+        act = self.store.add_action(
+            post_id="p500", agent_id="agent_1", action_type="comment",
+            content="Evening safari is great. Visit https://tours.example.com", status="approved",
+        )
+        self.store.mark_action_executed(act)
+
+        ex_id = self.store.record_training_example(
+            post_text=post["text"],
+            reply_text="Auto reply",
+            source="auto_posted",
+            post_id="p500",
+            agent_id="agent_1",
+        )
+        self.assertTrue(ex_id > 0)
+
+        # User edits reply -> overwrite_human=False later must NOT clobber user's edit
+        rated = self.store.rate_action_training(
+            act, rating="edited", edited_reply="Pick 3 PM desert safari! https://tours.example.com", feedback_note="More specific"
+        )
+        self.assertEqual(rated["example_id"], ex_id)
+        self.store.record_training_example(
+            post_text=post["text"], reply_text="Old auto", source="auto_posted", post_id="p500", overwrite_human=False
+        )
+        examples = self.store.list_training_examples()
+        self.assertEqual(examples[0]["reply_text"], "Pick 3 PM desert safari! https://tours.example.com")
+
+        # Relevant ranking prefers keyword overlap + human-curated examples
+        self.store.record_training_example(
+            post_text="Metro Nol card cost?", reply_text="Buy Silver Nol card.", source="manual", rating="good"
+        )
+        self.store.record_training_example(
+            post_text="Random post", reply_text="Great question!", source="user_bad", rating="bad", feedback_note="No cheesy opener"
+        )
+        good, bad = self.store.relevant_training_examples("Looking for desert safari prices in Dubai")
+        self.assertEqual(good[0]["post_text"], "Best desert safari in Dubai?")
+        self.assertEqual(len(bad), 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ds_path = pathlib.Path(tmp) / "train.jsonl"
+            cnt = self.store.export_training_jsonl(ds_path, destination="Dubai, UAE")
+            self.assertEqual(cnt, 2)
+            self.assertTrue(ds_path.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

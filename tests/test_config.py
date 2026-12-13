@@ -3,13 +3,19 @@ import pathlib
 import tempfile
 import unittest
 
+import yaml
+
 from fbbot.config import (
     DEFAULTS,
     _load_groups_source,
     _merge,
+    add_group_urls,
     expand_agents_to_count,
     get_agents,
+    normalize_group_url,
     parse_proxy,
+    remove_group_url,
+    save_config_patch,
 )
 
 
@@ -123,6 +129,55 @@ class ConfigScalingTest(unittest.TestCase):
         self.assertEqual(len(active["agent_3"]["groups"]), 2)
         combined = active["agent_1"]["groups"] + active["agent_3"]["groups"]
         self.assertEqual(set(combined), set(groups))
+
+    def test_normalize_add_and_remove_group_urls_with_groups_file(self):
+        self.assertEqual(
+            normalize_group_url("m.facebook.com/groups/dubaitours?ref=share"),
+            "https://www.facebook.com/groups/dubaitours/",
+        )
+        with self.assertRaises(ValueError):
+            normalize_group_url("https://facebook.com/marketplace")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cfg_path = root / "config.yaml"
+            gf_path = root / "groups.txt"
+            gf_path.write_text("https://www.facebook.com/groups/first/\n", encoding="utf-8")
+            cfg_path.write_text(
+                yaml.safe_dump({"groups_file": "groups.txt", "destination": "Dubai, UAE"}, sort_keys=False),
+                encoding="utf-8",
+            )
+            res = add_group_urls(
+                [
+                    "https://fb.com/share/g/NewShare123/",
+                    "https://www.facebook.com/groups/first/",
+                    "not-a-group",
+                ],
+                config_path=cfg_path,
+            )
+            self.assertEqual(res["added"], ["https://www.facebook.com/share/g/NewShare123/"])
+            self.assertEqual(len(res["skipped"]), 1)
+            self.assertEqual(len(res["invalid"]), 1)
+            self.assertTrue(remove_group_url("https://www.facebook.com/share/g/NewShare123/", config_path=cfg_path))
+            self.assertEqual(gf_path.read_text(encoding="utf-8").strip(), "https://www.facebook.com/groups/first/")
+
+    def test_save_config_patch_syncs_promotion_and_agent_post_settings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = pathlib.Path(tmp) / "config.yaml"
+            cfg_path.write_text(
+                yaml.safe_dump({
+                    "destination": "Dubai, UAE",
+                    "post": {"auto_post": False, "auto_post_min_confidence": "high"},
+                    "agents": {"agent_1": {"name": "Ali", "post": {"auto_post": False}}},
+                }, sort_keys=False),
+                encoding="utf-8",
+            )
+            merged = save_config_patch({
+                "promotion": {"website_url": "https://tours.example.com", "include_link": "always"},
+                "post": {"auto_post": True, "auto_post_min_confidence": "low"},
+            }, config_path=cfg_path)
+            self.assertEqual(merged["promotion"]["website_url"], "https://tours.example.com")
+            self.assertTrue(merged["agents"]["agent_1"]["post"]["auto_post"])
 
 
 if __name__ == "__main__":

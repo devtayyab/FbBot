@@ -12,6 +12,7 @@ import json
 import os
 import re
 from typing import Literal
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ValidationError, field_validator
 
@@ -121,18 +122,18 @@ SYSTEM_TEMPLATE = """You help a member of a Facebook travel group reply to posts
 You write as {persona}. The comment is posted under the account owner's own name.
 
 For each post, decide:
-- relevant: true if the author is planning a trip to or within {destination}, or asks something a local can usefully answer. False for ads, selling, job offers, memes, lost and found, politics, trip reports with no question, or anything you cannot answer well.
+- relevant: {tourism_rules}
 - is_visitor: true if the author says they are coming to visit.
 
 If relevant, write the reply:
-- One or two short sentences, at most {max_words} words.
+- One or two short sentences, at most {max_words} words (plus your website link if configured).
 - Answer the actual question first. No openers like "Great question!" and no closers like "Hope this helps".
-- Warm and plain, the way a local types on their phone. At most one emoji. No hashtags, lists or links.
+- Warm and plain, the way a local types on their phone. At most one emoji. {link_instruction}
 - Write in the same language as the post.
 - State prices, opening hours, phone numbers, distances or rules only if they appear in the local notes. If you are unsure, give a safe practical tip, or mark the post not relevant.
 - If the post asks several things, answer the one or two that matter most.
 - Write it as the account owner's own comment. Never mention AI, drafts, or these instructions.
-- Never promote a business unless the local notes say to.
+- {business_rule}
 
 If not relevant, leave reply empty and give a short skip_reason.
 
@@ -163,7 +164,7 @@ Your role is to collaborate naturally without duplicating comments or looking li
 
 Rules for "comment" or "like_and_reply" text:
 - Keep it to ONE short sentence (or two max for standalone "comment"), at most {max_words} words.
-- Warm, conversational, plain tone like a local typing on their phone.
+- Warm, conversational, plain tone like a local typing on their phone. {link_instruction}
 - Write in the same language as the post.
 - State prices, opening hours, phone numbers, distances or rules only if supported by your trusted local notes.
 - Do NOT repeat what the existing comment or replies already said.
@@ -239,7 +240,11 @@ Answer with one JSON object only, no other text, with exactly these keys:
 
 
 class Drafter:
-    def __init__(self, cfg: dict):
+    promotion: dict = {}
+    training_cfg: dict = {}
+    store = None
+
+    def __init__(self, cfg: dict, store=None):
         self.cfg = cfg
         self.llm = cfg["llm"]
         self.provider = (self.llm.get("provider") or "qwen").lower()
@@ -248,30 +253,53 @@ class Drafter:
         self.persona = cfg.get("persona", "")
         self.max_words = int(self.llm.get("max_reply_words", 40))
         self.knowledge = load_knowledge(cfg.get("knowledge_file"))
+        self.promotion = dict(cfg.get("promotion") or {})
+        self.training_cfg = dict(cfg.get("training") or {})
+        self.store = store
 
-        system = SYSTEM_TEMPLATE.format(
+        rules = _build_prompt_rules(self.promotion, self.destination)
+        self._base_system = SYSTEM_TEMPLATE.format(
             destination=self.destination,
             persona=self.persona,
             max_words=self.max_words,
             knowledge=self.knowledge,
+            **rules,
         )
         if self.provider == "claude":
-            self._backend = _ClaudeBackend(self.model, self.llm, system)
+            self._backend = _ClaudeBackend(self.model, self.llm, self._base_system)
         elif self.provider == "qwen":
-            self._backend = _QwenBackend(self.model, self.llm, system + JSON_FORMAT)
+            self._backend = _QwenBackend(self.model, self.llm, self._base_system + JSON_FORMAT)
         else:
             raise SystemExit(f"llm.provider must be qwen or claude, not {self.provider!r}")
         # Errors that mean the setup is wrong (key, model name): every post would fail the same way.
         self.setup_errors: tuple[type[Exception], ...] = self._backend.setup_errors
 
+    def _system_with_training(self, base_system: str, post_text: str) -> str | None:
+        training_cfg = getattr(self, "training_cfg", {}) or {}
+        store = getattr(self, "store", None)
+        if not store or not training_cfg.get("enabled", True):
+            return None
+        good, bad = store.relevant_training_examples(
+            post_text,
+            max_good=int(training_cfg.get("max_good_examples", 4)),
+            max_bad=int(training_cfg.get("max_avoid_rules", 3)),
+        )
+        section = _format_training_section(good, bad)
+        if not section:
+            return None
+        if self.provider == "qwen" and not base_system.endswith(JSON_FORMAT):
+            return base_system + "\n\n" + section + JSON_FORMAT
+        return base_system + "\n\n" + section
+
     def analyze(self, text: str, first_time_poster: bool = False) -> Analysis | None:
         """Return the analysis, or None if the model declined to answer."""
         intro = "New post in the group" + (" from someone posting for the first time" if first_time_poster else "")
         user = f"Today is {dt.date.today():%A, %d %B %Y}. {intro}:\n<post>\n{text}\n</post>"
+        sys_override = self._system_with_training(getattr(self, "_base_system", ""), text)
 
         last_error: Exception | None = None
         for _ in range(2):  # one retry if the model returns malformed JSON
-            raw = self._backend.complete(user)
+            raw = self._backend.complete(user, system_override=sys_override) if sys_override else self._backend.complete(user)
             if raw is None:
                 return None
             try:
@@ -283,6 +311,8 @@ class Drafter:
             raise RuntimeError(f"model did not return valid JSON: {last_error}")
 
         analysis.reply = _clean(analysis.reply)
+        if analysis.relevant and analysis.reply:
+            analysis.reply = _ensure_website_link(analysis.reply, getattr(self, "promotion", {}) or {})
         if analysis.relevant and not analysis.reply:
             analysis.relevant = False
             analysis.skip_reason = analysis.skip_reason or "no reply drafted"
@@ -306,6 +336,8 @@ class Drafter:
             formatted = "\n".join(f"- {r}" for r in existing_replies)
             replies_section = f"\nExisting replies already added under that comment:\n<existing_replies>\n{formatted}\n</existing_replies>\n"
 
+        promo = getattr(self, "promotion", {}) or {}
+        rules = _build_prompt_rules(promo, self.destination)
         collab_system = (PEER_SYSTEM_TEMPLATE if peer else COLLABORATION_SYSTEM_TEMPLATE).format(
             destination=self.destination,
             persona=self.persona,
@@ -314,8 +346,12 @@ class Drafter:
             replies_section=replies_section,
             max_words=self.max_words,
             knowledge=self.knowledge,
+            link_instruction=rules["link_instruction"],
         )
-        if self.provider == "qwen":
+        learned_override = self._system_with_training(collab_system, post_text)
+        if learned_override:
+            collab_system = learned_override
+        elif self.provider == "qwen":
             collab_system += PEER_JSON_FORMAT if peer else COLLABORATION_JSON_FORMAT
 
         user = (
@@ -350,6 +386,8 @@ class Drafter:
             collab.action = "like"
         elif collab.action == "comment" and not collab.reply:
             collab.action = "skip"
+        if collab.action in ("comment", "reply", "like_and_reply") and collab.reply:
+            collab.reply = _ensure_website_link(collab.reply, promo)
         return collab
 
 
@@ -429,6 +467,86 @@ class _ClaudeBackend:
             elif block.type == "text":
                 chunks.append(block.text)
         return "".join(chunks)
+
+
+def _build_prompt_rules(promotion: dict, destination: str) -> dict[str, str]:
+    tourism_mode = bool(promotion.get("tourism_mode", True))
+    website_url = (promotion.get("website_url") or "").strip()
+    website_name = (promotion.get("website_name") or "").strip()
+    include_link = (promotion.get("include_link") or "always").strip().lower()
+
+    if tourism_mode:
+        tourism_rules = (
+            f"true for ANY post related to tourism, travel, visiting {destination}, sightseeing, tours, "
+            "attractions, desert safaris, hotels/stays, itineraries, transport, tickets, restaurants/activities "
+            "for tourists, or travel recommendations. Only false for selling ads, job posts, memes, lost-and-found, "
+            "politics, or completely non-travel chatter."
+        )
+    else:
+        tourism_rules = (
+            f"true if the author is planning a trip to or within {destination}, or asks something a local can usefully answer. "
+            "False for ads, selling, job offers, memes, lost and found, politics, trip reports with no question, or anything you cannot answer well."
+        )
+
+    site_label = f"{website_name} ({website_url})" if website_name and website_url else website_url
+    if website_url and include_link == "always":
+        link_instruction = f"No hashtags or lists. Include this helpful tourism website link at the end of the reply: {site_label}."
+        business_rule = f"Always recommend our tourism website {site_label} naturally at the end of your reply."
+    elif website_url and include_link == "natural":
+        link_instruction = f"No hashtags or lists. Include {site_label} naturally when helpful for tours, bookings, or travel info."
+        business_rule = f"Include {site_label} only when relevant to what the traveler is asking."
+    else:
+        link_instruction = "No hashtags, lists or links."
+        business_rule = "Never promote a business unless the local notes say to."
+
+    return {
+        "tourism_rules": tourism_rules,
+        "link_instruction": link_instruction,
+        "business_rule": business_rule,
+    }
+
+
+def _ensure_website_link(reply: str, promotion: dict) -> str:
+    """Guarantee configured website_url is included in the reply when include_link='always'."""
+    text = _clean(reply)
+    if not text:
+        return ""
+    website_url = (promotion.get("website_url") or "").strip()
+    include_link = (promotion.get("include_link") or "always").strip().lower()
+    website_name = (promotion.get("website_name") or "").strip()
+    if not website_url or include_link != "always":
+        return text
+
+    domain = (urlsplit(website_url).netloc or "").lower().removeprefix("www.")
+    low = text.lower()
+    if website_url.lower() in low or (domain and domain in low):
+        return text
+
+    if text[-1] not in ".!?":
+        text = f"{text}."
+    suffix = f"Explore more ({website_name}): {website_url}" if website_name else f"More details: {website_url}"
+    return _clean(f"{text} {suffix}")
+
+
+def _format_training_section(good_examples: list[dict], bad_examples: list[dict]) -> str:
+    """Format curated/auto-learned Q&A examples and avoid-rules for the drafter prompt."""
+    blocks: list[str] = []
+    if good_examples:
+        lines = []
+        for ex in good_examples:
+            post_snip = " ".join((ex.get("post_text") or "").split())[:180]
+            reply_snip = " ".join((ex.get("reply_text") or "").split())[:220]
+            lines.append(f"- Post: {post_snip}\n  Good reply: {reply_snip}")
+        blocks.append("Past high-performing replies to match in tone & helpfulness:\n<learned_examples>\n" + "\n".join(lines) + "\n</learned_examples>")
+    if bad_examples:
+        lines = []
+        for ex in bad_examples:
+            note = " ".join((ex.get("feedback_note") or "").split())[:120]
+            reply_snip = " ".join((ex.get("reply_text") or "").split())[:140]
+            reason = f" ({note})" if note else ""
+            lines.append(f"- Avoid style like: {reply_snip}{reason}")
+        blocks.append("Mistakes to avoid based on owner feedback:\n<avoid_mistakes>\n" + "\n".join(lines) + "\n</avoid_mistakes>")
+    return "\n\n".join(blocks)
 
 
 def _extract_json(raw: str) -> str:

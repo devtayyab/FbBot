@@ -17,6 +17,8 @@ from __future__ import annotations
 import csv
 import datetime as dt
 import json
+import pathlib
+import re
 import sqlite3
 
 from .config import DB_PATH
@@ -74,6 +76,22 @@ CREATE TABLE IF NOT EXISTS agent_actions (
 CREATE INDEX IF NOT EXISTS idx_agent_actions_post ON agent_actions(post_id);
 CREATE INDEX IF NOT EXISTS idx_agent_actions_agent ON agent_actions(agent_id);
 CREATE INDEX IF NOT EXISTS idx_agent_actions_status ON agent_actions(status);
+
+CREATE TABLE IF NOT EXISTS training_examples (
+    example_id    INTEGER PRIMARY KEY AUTOINCREMENT,
+    post_id       TEXT,
+    agent_id      TEXT,
+    post_text     TEXT NOT NULL,
+    reply_text    TEXT NOT NULL,
+    rating        TEXT NOT NULL DEFAULT 'good', -- 'good' | 'edited' | 'bad'
+    feedback_note TEXT DEFAULT '',
+    source        TEXT NOT NULL DEFAULT 'auto_posted', -- 'auto_posted' | 'user_good' | 'user_edited' | 'user_bad' | 'manual'
+    usage_count   INTEGER NOT NULL DEFAULT 0,
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_training_post ON training_examples(post_id);
+CREATE INDEX IF NOT EXISTS idx_training_rating ON training_examples(rating);
 """
 
 
@@ -628,3 +646,365 @@ class Store:
                ORDER BY a.action_id DESC LIMIT ?""",
             (limit,),
         ).fetchall()
+
+    # ---- bulk review helpers --------------------------------------------
+
+    def approve_all_pending(self, agent_id: str | None = None) -> int:
+        rows = self.pending_actions(agent_id=agent_id)
+        for row in rows:
+            self.approve_action(row["action_id"], by="review")
+        return len(rows)
+
+    def skip_all_pending(self, agent_id: str | None = None) -> int:
+        rows = self.pending_actions(agent_id=agent_id)
+        for row in rows:
+            self.set_action_status(row["action_id"], "skipped")
+        return len(rows)
+
+    # ---- continuous training & feedback ---------------------------------
+
+    def record_training_example(
+        self,
+        post_text: str,
+        reply_text: str,
+        rating: str = "good",
+        source: str = "auto_posted",
+        feedback_note: str = "",
+        post_id: str | None = None,
+        agent_id: str | None = None,
+        overwrite_human: bool = True,
+    ) -> int:
+        """Save or update a training example used to continuously improve future replies."""
+        clean_post = str(post_text or "").strip()
+        clean_reply = str(reply_text or "").strip()
+        if not clean_post or not clean_reply:
+            return 0
+        norm_rating = rating if rating in ("good", "edited", "bad") else "good"
+        now = _now()
+
+        if post_id:
+            existing = self.db.execute(
+                "SELECT example_id, source FROM training_examples WHERE post_id = ? ORDER BY example_id LIMIT 1",
+                (post_id,),
+            ).fetchone()
+            if existing:
+                is_human = existing["source"] in ("user_good", "user_edited", "user_bad", "manual")
+                if is_human and not overwrite_human:
+                    return int(existing["example_id"])
+                self.db.execute(
+                    """UPDATE training_examples
+                       SET post_text = ?, reply_text = ?, rating = ?, feedback_note = ?, source = ?,
+                           agent_id = COALESCE(?, agent_id), updated_at = ?
+                       WHERE example_id = ?""",
+                    (clean_post, clean_reply, norm_rating, feedback_note or "", source, agent_id, now, existing["example_id"]),
+                )
+                self.db.commit()
+                return int(existing["example_id"])
+
+        cur = self.db.execute(
+            """INSERT INTO training_examples (
+                   post_id, agent_id, post_text, reply_text, rating, feedback_note, source, created_at, updated_at
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (post_id, agent_id, clean_post, clean_reply, norm_rating, feedback_note or "", source, now, now),
+        )
+        self.db.commit()
+        return int(cur.lastrowid)
+
+    def set_training_rating(
+        self,
+        example_id: int,
+        rating: str,
+        reply_text: str | None = None,
+        feedback_note: str | None = None,
+    ) -> None:
+        norm_rating = rating if rating in ("good", "edited", "bad") else "good"
+        source = "user_bad" if norm_rating == "bad" else ("user_edited" if norm_rating == "edited" else "user_good")
+        self.db.execute(
+            """UPDATE training_examples
+               SET rating = ?,
+                   source = CASE WHEN source = 'manual' AND ? != 'bad' THEN 'manual' ELSE ? END,
+                   reply_text = COALESCE(?, reply_text),
+                   feedback_note = COALESCE(?, feedback_note),
+                   updated_at = ?
+               WHERE example_id = ?""",
+            (norm_rating, norm_rating, source, reply_text, feedback_note, _now(), example_id),
+        )
+        self.db.commit()
+
+    def delete_training_example(self, example_id: int) -> None:
+        self.db.execute("DELETE FROM training_examples WHERE example_id = ?", (example_id,))
+        self.db.commit()
+
+    def list_training_examples(self, limit: int = 100) -> list[dict]:
+        rows = self.db.execute(
+            "SELECT * FROM training_examples ORDER BY updated_at DESC, example_id DESC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def rate_action_training(
+        self,
+        action_id: int,
+        rating: str,
+        edited_reply: str | None = None,
+        feedback_note: str = "",
+    ) -> dict:
+        """Record human feedback (good / bad / edited) on a drafted or posted action."""
+        row = self.db.execute(
+            """SELECT a.*, p.text AS post_text
+               FROM agent_actions a
+               JOIN posts p ON a.post_id = p.post_id
+               WHERE a.action_id = ?""",
+            (action_id,),
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"Action {action_id} not found")
+
+        clean_edit = (edited_reply or "").strip()
+        final_reply = clean_edit or (row["content"] or "").strip()
+        if clean_edit:
+            eff_rating = "edited"
+            source = "user_edited"
+            if row["status"] in ("pending", "approved"):
+                self.approve_action(action_id, content=clean_edit, by="edited")
+        elif rating == "bad":
+            eff_rating = "bad"
+            source = "user_bad"
+            if row["status"] in ("pending", "approved"):
+                self.set_action_status(action_id, "skipped")
+        else:
+            eff_rating = "good"
+            source = "user_good"
+            if row["status"] == "pending":
+                self.approve_action(action_id, by="review")
+
+        ex_id = self.record_training_example(
+            post_text=row["post_text"] or "",
+            reply_text=final_reply or (row["target_comment_text"] or "(like)"),
+            rating=eff_rating,
+            source=source,
+            feedback_note=feedback_note,
+            post_id=row["post_id"],
+            agent_id=row["agent_id"],
+            overwrite_human=True,
+        )
+        return {"example_id": ex_id, "rating": eff_rating, "source": source, "action_id": action_id}
+
+    def relevant_training_examples(
+        self,
+        post_text: str,
+        max_good: int = 4,
+        max_bad: int = 3,
+    ) -> tuple[list[dict], list[dict]]:
+        """Retrieve relevant good examples and recent bad/avoid rules without blocking readers."""
+        stop_words = {"the", "and", "for", "with", "this", "that", "from", "have", "what", "when", "where", "your", "are"}
+        tokens = {
+            w for w in re.findall(r"[a-z0-9]{3,}", (post_text or "").lower())
+            if w not in stop_words
+        }
+        source_weight = {"user_edited": 6, "user_good": 5, "manual": 5, "auto_posted": 2, "user_bad": 4}
+
+        good_rows = [
+            dict(r) for r in self.db.execute(
+                "SELECT * FROM training_examples WHERE rating IN ('good', 'edited') ORDER BY updated_at DESC, example_id DESC LIMIT 200"
+            ).fetchall()
+        ]
+        for row in good_rows:
+            row_tokens = set(re.findall(r"[a-z0-9]{3,}", (row["post_text"] or "").lower())) - stop_words
+            overlap = len(tokens & row_tokens)
+            row["_score"] = source_weight.get(row["source"], 1) + overlap * 3
+        good_rows.sort(key=lambda r: (r["_score"], r["updated_at"], r["example_id"]), reverse=True)
+        chosen_good = good_rows[: max(0, int(max_good))]
+
+        bad_rows = [
+            dict(r) for r in self.db.execute(
+                "SELECT * FROM training_examples WHERE rating = 'bad' ORDER BY updated_at DESC, example_id DESC LIMIT 50"
+            ).fetchall()
+        ]
+        chosen_bad = bad_rows[: max(0, int(max_bad))]
+        return chosen_good, chosen_bad
+
+    def training_stats(self) -> dict[str, int]:
+        rows = self.db.execute(
+            "SELECT rating, source, COUNT(*) AS cnt FROM training_examples GROUP BY rating, source"
+        ).fetchall()
+        stats = {"total": 0, "good": 0, "edited": 0, "bad": 0, "auto_captured": 0, "manual_or_human": 0}
+        for r in rows:
+            cnt = int(r["cnt"])
+            stats["total"] += cnt
+            if r["rating"] in ("good", "edited", "bad"):
+                stats[r["rating"]] += cnt
+            if r["source"] == "auto_posted":
+                stats["auto_captured"] += cnt
+            else:
+                stats["manual_or_human"] += cnt
+        return stats
+
+    def export_training_jsonl(self, path, destination: str = "Dubai, UAE") -> int:
+        """Export positive/edited examples in OpenAI/Qwen chat JSONL format for offline fine-tuning."""
+        p = pathlib.Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        rows = self.db.execute(
+            """SELECT post_text, reply_text, rating, source
+               FROM training_examples
+               WHERE rating IN ('good', 'edited')
+               ORDER BY example_id ASC"""
+        ).fetchall()
+        sys_msg = (
+            f"You are a helpful local tourism assistant in {destination}. "
+            "Answer visitor questions naturally and accurately in one or two short sentences."
+        )
+        with open(p, "w", encoding="utf-8") as fh:
+            for r in rows:
+                record = {
+                    "messages": [
+                        {"role": "system", "content": sys_msg},
+                        {"role": "user", "content": r["post_text"]},
+                        {"role": "assistant", "content": r["reply_text"]},
+                    ],
+                    "meta": {"rating": r["rating"], "source": r["source"]},
+                }
+                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        return len(rows)
+
+    # ---- dashboard analytics & feeds ------------------------------------
+
+    def dashboard_summary(self, agents: dict[str, dict] | None = None) -> dict:
+        action_rows = self.db.execute("SELECT status, COUNT(*) AS cnt FROM agent_actions GROUP BY status").fetchall()
+        actions_by_status = {r["status"]: int(r["cnt"]) for r in action_rows}
+
+        exec_row = self.db.execute(
+            """SELECT COUNT(*) FROM agent_actions
+               WHERE executed_at IS NOT NULL AND status IN ('posted', 'unverified')"""
+        ).fetchone()
+        legacy_exec = self.db.execute(
+            """SELECT COUNT(*) FROM posts p
+               WHERE p.posted_at IS NOT NULL AND p.status IN ('posted', 'unverified')
+                 AND NOT EXISTS (SELECT 1 FROM agent_actions a WHERE a.post_id = p.post_id)"""
+        ).fetchone()
+
+        per_agent: list[dict] = []
+        for aid, acfg in (agents or {}).items():
+            posted_today = self.posted_today_by_agent(aid)
+            due_now = len(self.due_actions(agent_id=aid))
+            waiting_delay = self.waiting_delay_count(aid)
+            pending_cnt = len(self.pending_actions(agent_id=aid))
+            failed_row = self.db.execute(
+                "SELECT COUNT(*) FROM agent_actions WHERE agent_id = ? AND status IN ('failed', 'unverified')",
+                (aid,),
+            ).fetchone()
+            per_agent.append({
+                "agent_id": aid,
+                "name": acfg.get("name", aid),
+                "groups_count": len(acfg.get("groups") or []),
+                "max_per_day": int(acfg.get("post", {}).get("max_per_day", 15)),
+                "posted_today": posted_today,
+                "due_now": due_now,
+                "waiting_delay": waiting_delay,
+                "pending": pending_cnt,
+                "issues": int(failed_row[0]) if failed_row else 0,
+            })
+
+        return {
+            "total_posts": self.total_posts(),
+            "posts_by_status": self.counts(),
+            "actions_by_status": actions_by_status,
+            "posted_today": self.posted_today(),
+            "total_commented_all_time": (int(exec_row[0]) if exec_row else 0) + (int(legacy_exec[0]) if legacy_exec else 0),
+            "per_agent": per_agent,
+            "training": self.training_stats(),
+        }
+
+    def list_actions_detailed(
+        self,
+        status: str = "all",
+        agent_id: str | None = None,
+        search: str = "",
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[dict]:
+        """Return multi-agent actions (plus legacy executed posts when appropriate) with post & training rating."""
+        sql = """SELECT a.action_id, a.post_id, a.agent_id, a.action_type, a.target_action_id,
+                        a.target_agent_id, a.target_comment_text, a.content, a.confidence,
+                        a.status, a.approved_by, a.error, a.delay_minutes, a.scheduled_after,
+                        a.created_at, a.executed_at,
+                        p.group_url, p.url, p.author_name, p.text AS post_text, p.created_at AS post_created_at,
+                        te.example_id AS training_example_id, te.rating AS training_rating,
+                        te.feedback_note AS training_note
+                 FROM agent_actions a
+                 JOIN posts p ON a.post_id = p.post_id
+                 LEFT JOIN training_examples te ON te.post_id = a.post_id
+                 WHERE 1=1"""
+        params: list = []
+        if status and status != "all":
+            if status == "executed":
+                sql += " AND a.status IN ('posted', 'unverified')"
+            else:
+                sql += " AND a.status = ?"
+                params.append(status)
+        else:
+            sql += " AND a.action_type != 'skip'"
+        if agent_id and agent_id != "all":
+            sql += " AND a.agent_id = ?"
+            params.append(agent_id)
+        if search:
+            like = f"%{search.strip()}%"
+            sql += " AND (p.text LIKE ? OR a.content LIKE ? OR p.author_name LIKE ? OR p.group_url LIKE ?)"
+            params.extend([like, like, like, like])
+        sql += " ORDER BY COALESCE(a.executed_at, a.created_at) DESC, a.action_id DESC LIMIT ? OFFSET ?"
+        params.extend([int(limit), int(offset)])
+        return [dict(r) for r in self.db.execute(sql, params).fetchall()]
+
+    def list_posts_detailed(
+        self,
+        status: str = "all",
+        search: str = "",
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[dict]:
+        sql = """SELECT p.post_id, p.group_url, p.url, p.author_name, p.text, p.created_at,
+                        p.first_seen, p.first_time_poster, p.status, p.analysis, p.draft,
+                        p.final_comment, p.approved_by, p.primary_agent_id, p.error, p.posted_at
+                 FROM posts p
+                 WHERE 1=1"""
+        params: list = []
+        if status and status != "all":
+            sql += " AND p.status = ?"
+            params.append(status)
+        if search:
+            like = f"%{search.strip()}%"
+            sql += " AND (p.text LIKE ? OR p.draft LIKE ? OR p.final_comment LIKE ? OR p.author_name LIKE ? OR p.group_url LIKE ?)"
+            params.extend([like, like, like, like, like])
+        sql += " ORDER BY p.first_seen DESC LIMIT ? OFFSET ?"
+        params.extend([int(limit), int(offset)])
+        return [dict(r) for r in self.db.execute(sql, params).fetchall()]
+
+    def group_stats(self, groups: list[str]) -> list[dict]:
+        """Return scraped post and commented counts aggregated per configured group URL."""
+        rows = self.db.execute(
+            """SELECT p.group_url,
+                      COUNT(DISTINCT p.post_id) AS posts_seen,
+                      SUM(CASE WHEN p.status = 'ignored' THEN 1 ELSE 0 END) AS ignored_posts,
+                      COUNT(DISTINCT CASE WHEN a.status IN ('posted', 'unverified') THEN a.action_id END) AS comments_posted,
+                      COUNT(DISTINCT CASE WHEN a.status IN ('approved', 'pending') THEN a.action_id END) AS queued_actions
+               FROM posts p
+               LEFT JOIN agent_actions a ON a.post_id = p.post_id
+               GROUP BY p.group_url"""
+        ).fetchall()
+        by_url: dict[str, dict] = {}
+        for r in rows:
+            key = (r["group_url"] or "").rstrip("/")
+            entry = by_url.setdefault(key, {"posts_seen": 0, "ignored_posts": 0, "comments_posted": 0, "queued_actions": 0})
+            entry["posts_seen"] += int(r["posts_seen"] or 0)
+            entry["ignored_posts"] += int(r["ignored_posts"] or 0)
+            entry["comments_posted"] += int(r["comments_posted"] or 0)
+            entry["queued_actions"] += int(r["queued_actions"] or 0)
+
+        result = []
+        seen_keys: set[str] = set()
+        for g in groups:
+            key = g.rstrip("/")
+            seen_keys.add(key)
+            stats = by_url.get(key, {"posts_seen": 0, "ignored_posts": 0, "comments_posted": 0, "queued_actions": 0})
+            result.append({"group_url": g, **stats})
+        return result

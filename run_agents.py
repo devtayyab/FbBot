@@ -70,9 +70,10 @@ def run_interactive(argv: list[str] | None = None) -> None:
     parser.add_argument("--count", type=int, help="How many agents to run (skips prompt)")
     parser.add_argument(
         "--mode",
-        choices=("run", "scan", "review", "post", "post-dry", "loop", "status"),
+        choices=("run", "scan", "review", "post", "post-dry", "loop", "status", "dashboard"),
         help="Execution mode (skips prompt)",
     )
+    parser.add_argument("--port", type=int, default=8080, help="Dashboard HTTP port (default: 8080)")
     parser.add_argument("--workers", type=int, help="Parallel Chrome windows (skips prompt)")
     parser.add_argument("--minutes", type=int, default=60, help="Loop interval in minutes (default: 60)")
     parser.add_argument("--debug", action="store_true")
@@ -115,7 +116,7 @@ def run_interactive(argv: list[str] | None = None) -> None:
     for aid, acfg in selected_agents.items():
         print(f"  [{aid}] assigned {len(acfg.get('groups') or [])} group(s)")
 
-    if not parsed.skip_login_check:
+    if not parsed.skip_login_check and parsed.mode != "dashboard":
         missing_login = [aid for aid in selected_ids if not has_saved_login(aid)]
         if missing_login:
             print(f"\nYe agent(s) abhi Facebook login nahi hain: {', '.join(missing_login)}")
@@ -134,6 +135,7 @@ def run_interactive(argv: list[str] | None = None) -> None:
         print("  [5] Post live   (approved comments/replies post karein)")
         print("  [6] Loop        (har N minutes baad automatically chalega)")
         print("  [7] Status      (swarm stats dekhein)")
+        print("  [8] Dashboard   (live web dashboard + groups + training)")
         choice_map = {
             "1": "run",
             "2": "scan",
@@ -142,13 +144,14 @@ def run_interactive(argv: list[str] | None = None) -> None:
             "5": "post",
             "6": "loop",
             "7": "status",
+            "8": "dashboard",
         }
         while True:
             pick = input("Select [1]: ").strip() or "1"
             if pick in choice_map:
                 mode = choice_map[pick]
                 break
-            print("Please choose 1 to 7.")
+            print("Please choose 1 to 8.")
 
     needs_groups = mode in ("scan", "run", "loop")
     needs_dest = needs_groups
@@ -181,6 +184,9 @@ def run_interactive(argv: list[str] | None = None) -> None:
         debug=parsed.debug,
         dry_run=dry_run,
         minutes=minutes,
+        host="127.0.0.1",
+        port=parsed.port,
+        no_browser=False,
     )
 
     print(f"\nLaunching mode='{mode}' for {count} agent(s) ({', '.join(selected_ids)}), workers={workers}...\n")
@@ -197,6 +203,8 @@ def run_interactive(argv: list[str] | None = None) -> None:
             cli.cmd_loop(expanded_cfg, args)
         elif mode == "status":
             cli.cmd_status(expanded_cfg, args)
+        elif mode == "dashboard":
+            cli.cmd_dashboard(expanded_cfg, args)
     except cli.NotLoggedIn as exc:
         print(f"\nStopped: {exc}")
         sys.exit(2)
