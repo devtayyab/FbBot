@@ -4,7 +4,16 @@ import pathlib
 import tempfile
 import unittest
 
-from fbbot.drafter import Analysis, CollaborationAnalysis, Drafter, _clean, _ensure_website_link, _extract_json
+from fbbot.drafter import (
+    Analysis,
+    CollaborationAnalysis,
+    Drafter,
+    _clean,
+    _ensure_website_link,
+    _extract_json,
+    _looks_like_spam_or_ad,
+    _sanitize_reply,
+)
 from fbbot.store import Store
 
 
@@ -160,6 +169,40 @@ class PromotionAndTrainingDrafterTest(unittest.TestCase):
                 self.assertIn("No cheesy filler phrases", d._backend.last_system)
             finally:
                 store.close()
+
+    def test_spam_filter_skips_ads_and_keeps_real_questions(self):
+        self.assertIsNotNone(_looks_like_spam_or_ad("Call Blue Diamond for pest control services in Dubai 050 944 1292"))
+        self.assertIsNotNone(_looks_like_spam_or_ad("Royal Way Car Lift available daily. WhatsApp 056-9324403"))
+        self.assertIsNotNone(_looks_like_spam_or_ad("Congratulations on being recognized as one of our top fans!"))
+        self.assertIsNotNone(_looks_like_spam_or_ad("Book now our packages! #Dubai #Tours #Safari #Travel #Deals"))
+        self.assertIsNone(_looks_like_spam_or_ad("Hi everyone, visiting Dubai next week. Where should we stay for desert safari?"))
+        self.assertIsNone(_looks_like_spam_or_ad("Can anyone recommend budget hotels near Dubai Metro?"))
+
+    def test_sanitize_reply_rejects_leaks_and_trims_cleanly(self):
+        promo = {"website_url": "https://edturism.vercel.app/", "website_name": "", "include_link": "always"}
+        _, bad_ai = _sanitize_reply("Nice safari! Visited by the AI. #VooTours", promo)
+        self.assertIsNotNone(bad_ai)
+        _, bad_ph = _sanitize_reply("Reach out at [Website Link] for discounts.", promo)
+        self.assertIsNotNone(bad_ph)
+        _, bad_ad = _sanitize_reply("Call us for pest control services today!", promo)
+        self.assertIsNotNone(bad_ad)
+        _, bad_frag = _sanitize_reply("Here's the details:.", promo)
+        self.assertIsNotNone(bad_frag)
+
+        cleaned, err = _sanitize_reply(
+            "Sure! **Take the Dubai Metro** using a Silver Nol card #Dubai. "
+            "Downtown and Marina are best for visitors. "
+            "Here is a third huge rambling sentence that should never appear in the final comment. "
+            "Visit my tourism website @https://edturism.vercel.app/ for more!",
+            promo,
+            max_words=28,
+        )
+        self.assertIsNone(err)
+        self.assertNotIn("**", cleaned)
+        self.assertNotIn("#Dubai", cleaned)
+        self.assertNotIn("third huge", cleaned)
+        self.assertEqual(cleaned.count("edturism.vercel.app"), 1)
+        self.assertTrue(cleaned.endswith("More details: https://edturism.vercel.app/"))
 
 
 if __name__ == "__main__":

@@ -293,6 +293,10 @@ class Drafter:
 
     def analyze(self, text: str, first_time_poster: bool = False) -> Analysis | None:
         """Return the analysis, or None if the model declined to answer."""
+        spam_reason = _looks_like_spam_or_ad(text)
+        if spam_reason:
+            return Analysis(relevant=False, reply="", confidence="high", skip_reason=spam_reason)
+
         intro = "New post in the group" + (" from someone posting for the first time" if first_time_poster else "")
         user = f"Today is {dt.date.today():%A, %d %B %Y}. {intro}:\n<post>\n{text}\n</post>"
         sys_override = self._system_with_training(getattr(self, "_base_system", ""), text)
@@ -310,9 +314,20 @@ class Drafter:
         else:
             raise RuntimeError(f"model did not return valid JSON: {last_error}")
 
-        analysis.reply = _clean(analysis.reply)
         if analysis.relevant and analysis.reply:
-            analysis.reply = _ensure_website_link(analysis.reply, getattr(self, "promotion", {}) or {})
+            clean_reply, reject_reason = _sanitize_reply(
+                analysis.reply,
+                getattr(self, "promotion", {}) or {},
+                max_words=int(getattr(self, "max_words", 40)),
+            )
+            if reject_reason:
+                analysis.relevant = False
+                analysis.reply = ""
+                analysis.skip_reason = reject_reason
+            else:
+                analysis.reply = clean_reply
+        else:
+            analysis.reply = _clean(analysis.reply)
         if analysis.relevant and not analysis.reply:
             analysis.relevant = False
             analysis.skip_reason = analysis.skip_reason or "no reply drafted"
@@ -387,7 +402,17 @@ class Drafter:
         elif collab.action == "comment" and not collab.reply:
             collab.action = "skip"
         if collab.action in ("comment", "reply", "like_and_reply") and collab.reply:
-            collab.reply = _ensure_website_link(collab.reply, promo)
+            clean_reply, reject_reason = _sanitize_reply(
+                collab.reply,
+                promo,
+                max_words=int(getattr(self, "max_words", 40)),
+            )
+            if reject_reason:
+                collab.action = "skip"
+                collab.reply = ""
+                collab.reason = reject_reason
+            else:
+                collab.reply = clean_reply
         return collab
 
 
@@ -400,12 +425,18 @@ class _QwenBackend:
         base_url = llm["base_url"]
         key_env = llm["api_key_env"]
         api_key = os.environ.get(key_env) or ""
+        is_local = "localhost" in base_url or "127.0.0.1" in base_url
         if not api_key:
-            if "localhost" in base_url or "127.0.0.1" in base_url:
+            if is_local:
                 api_key = "local"  # Ollama and similar ignore the key
             else:
                 raise SystemExit(f"Set {key_env} in .env (your Qwen API key).")
-        self.client = openai.OpenAI(base_url=base_url, api_key=api_key, timeout=120)
+        self.client = openai.OpenAI(
+            base_url=base_url,
+            api_key=api_key,
+            timeout=90 if is_local else 120,
+            max_retries=0 if is_local else 2,
+        )
         self.model = model
         self.system = system
         self.extra_body = llm.get("extra_body") or None
@@ -417,7 +448,7 @@ class _QwenBackend:
             model=self.model,
             messages=[{"role": "system", "content": sys_prompt}, {"role": "user", "content": user}],
             response_format={"type": "json_object"},
-            max_tokens=800,
+            max_tokens=350,
             extra_body=self.extra_body,  # e.g. {"enable_thinking": false} for Alibaba Cloud
         )
         choice = response.choices[0]
@@ -477,10 +508,10 @@ def _build_prompt_rules(promotion: dict, destination: str) -> dict[str, str]:
 
     if tourism_mode:
         tourism_rules = (
-            f"true for ANY post related to tourism, travel, visiting {destination}, sightseeing, tours, "
-            "attractions, desert safaris, hotels/stays, itineraries, transport, tickets, restaurants/activities "
-            "for tourists, or travel recommendations. Only false for selling ads, job posts, memes, lost-and-found, "
-            "politics, or completely non-travel chatter."
+            f"true ONLY when a real traveler/visitor asks about or plans tourism, sightseeing, tours, desert safaris, "
+            f"beaches, attractions, hotels, transport, itineraries, or dining in {destination}. "
+            "ALWAYS false for ads, tour companies promoting packages, WhatsApp/phone numbers, car lifts, pest control, "
+            "real estate, job posts, selling, top-fan announcements, memes, or non-travel chatter."
         )
     else:
         tourism_rules = (
@@ -490,7 +521,10 @@ def _build_prompt_rules(promotion: dict, destination: str) -> dict[str, str]:
 
     site_label = f"{website_name} ({website_url})" if website_name and website_url else website_url
     if website_url and include_link == "always":
-        link_instruction = f"No hashtags or lists. Include this helpful tourism website link at the end of the reply: {site_label}."
+        link_instruction = (
+            f"No markdown (**), no hashtags, no bullet lists, no phone numbers. "
+            f"Include ONLY this website link at the end: {site_label}."
+        )
         business_rule = f"Always recommend our tourism website {site_label} naturally at the end of your reply."
     elif website_url and include_link == "natural":
         link_instruction = f"No hashtags or lists. Include {site_label} naturally when helpful for tours, bookings, or travel info."
@@ -504,6 +538,115 @@ def _build_prompt_rules(promotion: dict, destination: str) -> dict[str, str]:
         "link_instruction": link_instruction,
         "business_rule": business_rule,
     }
+
+
+_HARD_AD_RE = re.compile(
+    r"\b("
+    r"pest\s*control|car\s*lift|carlift|pick\s*(?:and|&|n)\s*drop|"
+    r"bed\s*space|partition\s*(?:for|available|near)|room\s*for\s*rent|flat\s*for\s*rent|villa\s*for\s*rent|"
+    r"ac\s*repair|cleaning\s*service|maids?\s*service|packers?\s*(?:and|&)\s*movers?|"
+    r"job\s*vacancy|we\s*are\s*hiring|now\s*hiring|looking\s*for\s*a\s*job|seeking\s*job|send\s*your\s*cv|apply\s*now|"
+    r"top\s*fan|recognized\s+as\s+one\s+of\s+our|rising\s*contributor|"
+    r"for\s*sale|selling\s*my|dm\s*to\s*buy|crypto|loan\s*available"
+    r")\b",
+    re.I,
+)
+_PROMO_SIGNAL_RE = re.compile(
+    r"(whatsapp|wa\.me|\+971|\b05\d[\s\-]?\d{3}[\s\-]?\d{4}\b|\b05\d{8}\b|"
+    r"\bcall\s+(?:us|now)\b|\bdm\s+(?:us|for)\b|\binbox\s+(?:us|for)\b|"
+    r"\bbook\s+(?:now|with\s+us|today)\b|\bcontact\s+us\b|\bspecial\s+offer\b|\bour\s+packages?\b)",
+    re.I,
+)
+_TRAVELER_ASK_RE = re.compile(
+    r"(\?|\blooking\s+for\b|\brecommend\w*\b|\bsuggestion\w*\b|\bany\s+tips\b|\bwhere\s+(?:can|to|should)\b|"
+    r"\bhow\s+(?:to|much|do\s+i)\b|\bwhich\s+(?:is|are|one)\b|\bplanning\s+a\s+trip\b|\bfirst\s+time\b|\bitinerary\b)",
+    re.I,
+)
+_FORBIDDEN_REPLY_RE = re.compile(
+    r"(visited\s+by\s+the\s+ai|\bas\s+an\s+ai\b|\bi(?:'m|\s+am)\s+an\s+ai\b|"
+    r"\[website\s+link\]|\[insert|\[your\s|\[link\]|"
+    r"congratulations\s+on\s+being\s+recognized|top\s*fan|zam\s*zam|"
+    r"pest\s*control|car\s*lift|book\s+your\s+next\s+trip\s+with|reach\s+out\s+now|whatsapp\s+at|"
+    r"no\s+visiting\s+from\s+me)",
+    re.I,
+)
+_OPENERS_RE = re.compile(r"^(?:great\s+question|certainly|absolutely|of\s+course|sure)[!.,\s]+", re.I)
+_CLOSERS_RE = re.compile(r"\s*(?:hope\s+this\s+helps|safe\s+travels|happy\s+celebrating[^.!]*)[!.]*$", re.I)
+_PHONE_RE = re.compile(r"(?<!\d)\+?\d[\d\s\-()]{7,}\d(?!\d)")
+_URL_RE = re.compile(r"@?https?://\S+", re.I)
+
+
+def _looks_like_spam_or_ad(text: str) -> str | None:
+    """Fast pre-LLM filter to skip ads, spam, jobs, car lifts, and top-fan announcements."""
+    clean = " ".join((text or "").split())
+    if not clean:
+        return "empty post"
+    m = _HARD_AD_RE.search(clean)
+    if m:
+        return f"spam/ad post ({m.group(0).lower()})"
+    hashtag_count = len(re.findall(r"#\w+", clean))
+    has_promo = bool(_PROMO_SIGNAL_RE.search(clean)) or hashtag_count >= 4
+    if has_promo and not _TRAVELER_ASK_RE.search(clean):
+        return "promotional business ad"
+    return None
+
+
+def _sanitize_reply(reply: str, promotion: dict, max_words: int = 40) -> tuple[str, str | None]:
+    """Enforce short, plain, human-like replies and reject AI/ad/placeholder leaks."""
+    text = _clean(reply)
+    if not text:
+        return "", "empty reply"
+    bad = _FORBIDDEN_REPLY_RE.search(text)
+    if bad:
+        return "", f"rejected unsafe reply ({bad.group(0).lower()})"
+
+    # Strip markdown, hashtags, list bullets, link lead-ins, phone numbers, and foreign URLs.
+    text = re.sub(r"[*_`]+", "", text)
+    text = re.sub(r"#\w+", "", text)
+    text = re.sub(r"(?:^|\s)(?:\d+\.|[-•])\s+", " ", text)
+    website_url = (promotion.get("website_url") or "").strip()
+    domain = (urlsplit(website_url).netloc or "").lower().removeprefix("www.") if website_url else ""
+    if domain:
+        text = re.sub(
+            rf"(?:(?:visit\s+(?:my|our)\s+(?:tourism\s+)?website(?:\s+at)?|more\s+details|explore\s+more[^:]*|check\s+out)\s*:?\s*)?@?(?:https?://)?(?:www\.)?{re.escape(domain)}\S*",
+            "",
+            text,
+            flags=re.I,
+        )
+    text = _URL_RE.sub("", text)
+    text = _PHONE_RE.sub("", text)
+    text = re.sub(r"(?:more\s+details|for\s+more\s+info|details\s+here)\s*:?\s*$", "", text, flags=re.I)
+    text = _OPENERS_RE.sub("", text)
+    text = _CLOSERS_RE.sub("", text)
+    text = _clean(re.sub(r"\s+([,.!?])", r"\1", text))
+    text = re.sub(r"([.!?])\1+", r"\1", text)
+    text = re.sub(r"\s*\(\s*\)", "", text).strip()
+
+    # Keep at most 2 concise sentences and cap core reply length to max_words.
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if s.strip()]
+    kept: list[str] = []
+    words_used = 0
+    word_cap = max(12, int(max_words or 40))
+    for sent in sentences[:2]:
+        w_cnt = len(sent.split())
+        if kept and words_used + w_cnt > word_cap:
+            break
+        if not kept and w_cnt > word_cap:
+            sent = " ".join(sent.split()[:word_cap]).rstrip(",;:") + "."
+            kept.append(sent)
+            words_used = word_cap
+            break
+        kept.append(sent)
+        words_used += w_cnt
+
+    core = _clean(" ".join(kept))
+    if core.endswith(":"):
+        return "", "incomplete reply"
+    if len(core.split()) < 4:
+        return "", "reply too short after cleanup"
+
+    final = _ensure_website_link(core, promotion)
+    return final, None
 
 
 def _ensure_website_link(reply: str, promotion: dict) -> str:
