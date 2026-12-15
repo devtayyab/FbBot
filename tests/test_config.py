@@ -179,6 +179,22 @@ class ConfigScalingTest(unittest.TestCase):
             self.assertEqual(merged["promotion"]["website_url"], "https://tours.example.com")
             self.assertTrue(merged["agents"]["agent_1"]["post"]["auto_post"])
 
+    def test_supporter_agents_do_not_take_groups_from_primary(self):
+        groups = [f"https://www.facebook.com/groups/{i}/" for i in range(6)]
+        cfg = _merge(DEFAULTS, {
+            "groups": groups,
+            "destination": "Dubai, UAE",
+            "agents": {
+                "agent_1": {"role": "primary"},
+                "agent_2": {"role": "supporter"},
+                "agent_3": {"role": "supporter"},
+            },
+        })
+        agents = get_agents(cfg)
+        self.assertEqual(agents["agent_1"]["groups"], groups)
+        self.assertEqual(agents["agent_2"]["groups"], [])
+        self.assertEqual(agents["agent_3"]["groups"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

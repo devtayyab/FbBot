@@ -175,6 +175,8 @@ class PromotionAndTrainingDrafterTest(unittest.TestCase):
         self.assertIsNotNone(_looks_like_spam_or_ad("Royal Way Car Lift available daily. WhatsApp 056-9324403"))
         self.assertIsNotNone(_looks_like_spam_or_ad("Congratulations on being recognized as one of our top fans!"))
         self.assertIsNotNone(_looks_like_spam_or_ad("Book now our packages! #Dubai #Tours #Safari #Travel #Deals"))
+        self.assertIsNotNone(_looks_like_spam_or_ad("200 aed 30min open desert 00971543711211"))
+        self.assertIsNotNone(_looks_like_spam_or_ad("Good Morning"))
         self.assertIsNone(_looks_like_spam_or_ad("Hi everyone, visiting Dubai next week. Where should we stay for desert safari?"))
         self.assertIsNone(_looks_like_spam_or_ad("Can anyone recommend budget hotels near Dubai Metro?"))
 
@@ -188,6 +190,21 @@ class PromotionAndTrainingDrafterTest(unittest.TestCase):
         self.assertIsNotNone(bad_ad)
         _, bad_frag = _sanitize_reply("Here's the details:.", promo)
         self.assertIsNotNone(bad_frag)
+        _, bad_comp = _sanitize_reply("Book with Three Brothers Tourism LLC for a desert safari!", promo)
+        self.assertIsNotNone(bad_comp)
+        _, bad_covid = _sanitize_reply("Safe to travel because of COVID measures.", promo)
+        self.assertIsNotNone(bad_covid)
+        _, bad_aema = _sanitize_reply("Taxi costs around 1.50 AEMA per person.", promo)
+        self.assertIsNotNone(bad_aema)
+        _, bad_price = _sanitize_reply("Desert safari costs 199 AED per person.", promo, knowledge="No prices here.")
+        self.assertIsNotNone(bad_price)
+        ok_price, ok_err = _sanitize_reply(
+            "Desert safari costs 199 AED per person with pickup.",
+            promo,
+            knowledge="Evening desert safari price: 199 AED per person.",
+        )
+        self.assertIsNone(ok_err)
+        self.assertIn("199 AED", ok_price)
 
         cleaned, err = _sanitize_reply(
             "Sure! **Take the Dubai Metro** using a Silver Nol card #Dubai. "
@@ -203,6 +220,122 @@ class PromotionAndTrainingDrafterTest(unittest.TestCase):
         self.assertNotIn("third huge", cleaned)
         self.assertEqual(cleaned.count("edturism.vercel.app"), 1)
         self.assertTrue(cleaned.endswith("More details: https://edturism.vercel.app/"))
+
+    def test_casual_referral_style_mentions_brand_and_link(self):
+        promo_fixed = {
+            "style": "casual_referral",
+            "website_url": "https://edturism.vercel.app/",
+            "website_name": "ED Tourism",
+            "include_link": "always",
+            "vary_link_phrase": False,
+        }
+        out_no_brand = _ensure_website_link("I loved visiting Desert Safari last month.", promo_fixed)
+        self.assertEqual(
+            out_no_brand,
+            "I loved visiting Desert Safari last month. I booked my package through ED Tourism: https://edturism.vercel.app/",
+        )
+        out_with_brand = _ensure_website_link("I visited Atlantis and booked through ED Tourism.", promo_fixed)
+        self.assertEqual(
+            out_with_brand,
+            "I visited Atlantis and booked through ED Tourism. Here is their link: https://edturism.vercel.app/",
+        )
+        promo_varied = {k: v for k, v in promo_fixed.items() if k != "vary_link_phrase"}
+        out_varied = _ensure_website_link("I visited Atlantis and booked through ED Tourism.", promo_varied)
+        self.assertIn("https://edturism.vercel.app/", out_varied)
+        self.assertTrue(out_varied.startswith("I visited Atlantis and booked through ED Tourism. "))
+
+    def test_supporter_mode_likes_and_replies_without_any_link(self):
+        class FakeBackend:
+            def complete(self, user, system_override=None, schema_override=None):
+                self.system = system_override
+                return json.dumps({
+                    "action": "reply",
+                    "reply": "Really amazing fun with ED Tourism! Visit https://edturism.vercel.app/",
+                    "confidence": "high",
+                    "reason": "endorse",
+                })
+
+        d = Drafter.__new__(Drafter)
+        d.provider = "qwen"
+        d.destination = "Dubai, UAE"
+        d.persona = "a friendly traveler"
+        d.max_words = 40
+        d.knowledge = ""
+        d.promotion = {
+            "style": "casual_referral",
+            "website_url": "https://edturism.vercel.app/",
+            "website_name": "ED Tourism",
+            "include_link": "off",
+        }
+        d.training_cfg = {"enabled": False}
+        d.store = None
+        d._backend = FakeBackend()
+
+        out = d.analyze_collaboration(
+            post_text="Best desert safari?",
+            primary_comment="I did it with ED Tourism! https://edturism.vercel.app/",
+            primary_agent_name="Ali",
+            peer=True,
+            peer_mode="support",
+        )
+        self.assertEqual(out.action, "like_and_reply")
+        self.assertNotIn("http", out.reply.lower())
+        self.assertNotIn("edturism.vercel.app", out.reply.lower())
+        self.assertIn("ED Tourism", out.reply)
+
+        funnel_promo = {
+            "style": "casual_referral",
+            "website_url": "https://edturism.vercel.app/",
+            "website_name": "ED Tourism",
+            "include_link": "always",
+        }
+        cleaned_step3, err3 = _sanitize_reply(
+            "I recommend ED Tourism – they made everything super smooth for me! Here\u2019s their site: https://edturism.vercel.app/",
+            funnel_promo,
+            max_words=32,
+        )
+        self.assertIsNone(err3)
+        self.assertIn("https://edturism.vercel.app/", cleaned_step3)
+        self.assertEqual(cleaned_step3.count("edturism.vercel.app"), 1)
+
+    def test_qwen_backend_falls_back_on_rate_limit(self):
+        from types import SimpleNamespace
+        from fbbot.drafter import _QwenBackend
+
+        class FakeRateLimit(Exception):
+            pass
+
+        calls: list[tuple[str, dict | None]] = []
+
+        class FakeClient:
+            def __init__(self):
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+            def _create(self, model, messages, response_format, max_tokens, extra_body=None, temperature=None):
+                calls.append((model, extra_body))
+                if model == "openai/gpt-oss-120b":
+                    raise FakeRateLimit("429 RPD")
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content='{"ok": true}'))]
+                )
+
+        b = _QwenBackend.__new__(_QwenBackend)
+        b.model = "openai/gpt-oss-120b"
+        b.models = ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"]
+        b.system = "sys"
+        b.extra_body = {"reasoning_effort": "low"}
+        b._rate_limit_error = FakeRateLimit
+        b.client = FakeClient()
+
+        out = b.complete("hi")
+        self.assertEqual(out, '{"ok": true}')
+        self.assertEqual(
+            calls,
+            [
+                ("openai/gpt-oss-120b", {"reasoning_effort": "low"}),
+                ("openai/gpt-oss-20b", {"reasoning_effort": "low"}),
+            ],
+        )
 
 
 if __name__ == "__main__":

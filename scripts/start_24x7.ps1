@@ -1,7 +1,7 @@
 param(
-    [int]$Count = 1,
+    [int]$Count = 3,
     [int]$Workers = 1,
-    [int]$Minutes = 30,
+    [int]$Minutes = 20,
     [int]$Port = 8080,
     [switch]$NoBrowser
 )

@@ -231,6 +231,24 @@ class StoreMultiAgentTest(unittest.TestCase):
             self.assertEqual(cnt, 2)
             self.assertTrue(ds_path.exists())
 
+    def test_due_actions_prioritizes_replies_before_new_comments(self):
+        self.store.add_post({"post_id": "pa", "url": "https://fb.com/g/pa", "text": "q1"}, "https://fb.com/g", "approved")
+        self.store.add_post({"post_id": "pb", "url": "https://fb.com/g/pb", "text": "q2"}, "https://fb.com/g", "approved")
+        c1 = self.store.add_action(post_id="pa", agent_id="agent_1", action_type="comment", content="First", status="approved")
+        r2 = self.store.add_action(post_id="pb", agent_id="agent_1", action_type="reply", content="Link reply", status="approved")
+        due_ids = [r["action_id"] for r in self.store.due_actions("agent_1")]
+        self.assertEqual(due_ids, [r2, c1])
+
+    def test_link_replies_today_by_agent_counts_only_url_actions(self):
+        self.store.add_post({"post_id": "pl1", "url": "https://fb.com/g/pl1", "text": "q1"}, "https://fb.com/g", "approved")
+        self.store.add_post({"post_id": "pl2", "url": "https://fb.com/g/pl2", "text": "q2"}, "https://fb.com/g", "approved")
+        c1 = self.store.add_action(post_id="pl1", agent_id="agent_1", action_type="comment", content="No link comment", status="approved")
+        r1 = self.store.add_action(post_id="pl2", agent_id="agent_1", action_type="reply", content="Check https://edturism.vercel.app/", status="approved")
+        self.store.mark_action_executed(c1)
+        self.store.mark_action_executed(r1)
+        self.assertEqual(self.store.posted_today_by_agent("agent_1"), 2)
+        self.assertEqual(self.store.link_replies_today_by_agent("agent_1"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

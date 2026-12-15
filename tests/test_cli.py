@@ -235,6 +235,126 @@ class MultiAgentCliTest(unittest.TestCase):
             self.assertTrue(ds_path.exists())
             self.assertIn("https://tours.example.com", ds_path.read_text(encoding="utf-8"))
 
+    def test_conversation_funnel_chains_4_steps_and_is_idempotent(self):
+        cfg = _merge(DEFAULTS, {
+            "groups": ["https://fb.com/groups/g1"],
+            "destination": "Dubai, UAE",
+            "promotion": {
+                "style": "conversation_funnel",
+                "website_url": "https://edturism.vercel.app/",
+                "website_name": "ED Tourism",
+                "include_link": "always",
+            },
+            "agents": {
+                "agent_1": {
+                    "role": "primary", "name": "Ali",
+                    "post": {"auto_post": True, "auto_post_min_confidence": "low"},
+                    "collaboration": {"reply_delay_mins": 0},
+                },
+                "agent_2": {
+                    "role": "supporter", "name": "Hamza",
+                    "post": {"auto_post": True, "auto_post_min_confidence": "low"},
+                    "collaboration": {"funnel_step": "ask_service", "min_delay_after_primary_mins": 0},
+                },
+                "agent_3": {
+                    "role": "supporter", "name": "Zain",
+                    "post": {"auto_post": True, "auto_post_min_confidence": "low"},
+                    "collaboration": {"funnel_step": "endorse", "min_delay_after_primary_mins": 0},
+                },
+            },
+        })
+        from fbbot.config import get_agents
+
+        class FunnelDrafter:
+            setup_errors = (ValueError,)
+
+            def __init__(self, agent_cfg):
+                self.agent_id = agent_cfg["agent_id"]
+
+            def analyze_funnel_step(self, post_text, step, primary_comment="", question_reply="", recommendation_reply=""):
+                replies = {
+                    "ask_service": ("like_and_reply", "Which services do you suggest for booking?"),
+                    "recommend_link": ("reply", "I suggest ED Tourism! Link: https://edturism.vercel.app/"),
+                    "endorse": ("like_and_reply", "Their services are really good, highly recommended!"),
+                }
+                act, txt = replies[step]
+                return CollaborationAnalysis(action=act, reply=txt, confidence="high", reason=step)
+
+        agents = get_agents(cfg)
+        drafters = {aid: FunnelDrafter(acfg) for aid, acfg in agents.items()}
+
+        with Store(self.db_path) as s:
+            s.add_post({"post_id": "f1", "url": "https://fb.com/g/f1", "text": "Best desert safari?"}, "https://fb.com/groups/g1", "approved")
+            act1 = s.add_action(
+                post_id="f1", agent_id="agent_1", action_type="comment",
+                content="I visited recently and really loved it!", status="approved", approved_by="auto",
+            )
+            primary_info = s.get_primary_comment("f1")
+            created1 = cli._coordinate_post(s, "f1", "Best desert safari?", agents, drafters, primary_info)
+            created2 = cli._coordinate_post(s, "f1", "Best desert safari?", agents, drafters, primary_info)
+            self.assertEqual(created1, 3)
+            self.assertEqual(created2, 0)  # idempotent!
+
+            acts = [dict(r) for r in s.get_post_actions("f1")]
+            self.assertEqual(len(acts), 4)
+            self.assertNotIn("http", acts[0]["content"])
+            self.assertEqual((acts[1]["agent_id"], acts[1]["action_type"], acts[1]["target_action_id"]), ("agent_2", "like_and_reply", act1))
+            self.assertNotIn("http", acts[1]["content"])
+            self.assertEqual((acts[2]["agent_id"], acts[2]["action_type"], acts[2]["target_action_id"]), ("agent_1", "reply", acts[1]["action_id"]))
+            self.assertIn("https://edturism.vercel.app/", acts[2]["content"])
+            self.assertEqual((acts[3]["agent_id"], acts[3]["action_type"], acts[3]["target_action_id"]), ("agent_3", "like_and_reply", acts[2]["action_id"]))
+            self.assertNotIn("http", acts[3]["content"])
+
+            # Verify strict sequential gating: only act1 is due first, then act2, then act3, then act4
+            self.assertEqual([r["action_id"] for r in s.due_actions("agent_1")], [act1])
+            self.assertEqual(s.due_actions("agent_2"), [])
+            s.mark_action_executed(act1)
+            self.assertEqual([r["action_id"] for r in s.due_actions("agent_2")], [acts[1]["action_id"]])
+            s.mark_action_executed(acts[1]["action_id"])
+            self.assertEqual([r["action_id"] for r in s.due_actions("agent_1")], [acts[2]["action_id"]])
+            s.mark_action_executed(acts[2]["action_id"])
+            self.assertEqual([r["action_id"] for r in s.due_actions("agent_3")], [acts[3]["action_id"]])
+
+    def test_post_agent_worker_holds_link_replies_when_daily_link_cap_reached(self):
+        from contextlib import nullcontext
+        from unittest.mock import patch
+
+        with Store(self.db_path) as s:
+            s.add_post({"post_id": "lc1", "url": "https://fb.com/g/lc1", "text": "q1"}, "https://fb.com/groups/g1", "approved")
+            s.add_post({"post_id": "lc2", "url": "https://fb.com/g/lc2", "text": "q2"}, "https://fb.com/groups/g1", "approved")
+            s.add_post({"post_id": "lc3", "url": "https://fb.com/g/lc3", "text": "q3"}, "https://fb.com/groups/g1", "approved")
+            done_link = s.add_action(post_id="lc1", agent_id="agent_1", action_type="reply", content="Already https://edturism.vercel.app/", status="approved")
+            s.mark_action_executed(done_link)
+            held_link = s.add_action(post_id="lc2", agent_id="agent_1", action_type="reply", content="Next https://edturism.vercel.app/", status="approved")
+            free_comment = s.add_action(post_id="lc3", agent_id="agent_1", action_type="comment", content="Loved visiting Dubai!", status="approved")
+
+        agent_cfg = {
+            "agent_id": "agent_1",
+            "post": {
+                "max_per_day": 10,
+                "max_per_run": 5,
+                "max_link_replies_per_day": 1,
+                "min_delay_seconds": 0,
+                "max_delay_seconds": 0,
+                "comment_box_labels": [],
+            },
+            "training": {"auto_capture": False},
+        }
+        posted = []
+        with patch.object(cli, "Store", side_effect=lambda: Store(self.db_path)), \
+             patch.object(cli, "_browser", return_value=nullcontext(object())), \
+             patch("fbbot.poster.post_comment", side_effect=lambda *a, **kw: posted.append(("comment", a[2]))), \
+             patch("fbbot.poster.reply_to_comment", side_effect=lambda *a, **kw: posted.append(("reply", a[3]))):
+            executed, _ = cli._post_agent_worker("agent_1", agent_cfg, dry_run=False)
+
+        self.assertEqual(executed, 1)
+        self.assertEqual(posted, [("comment", "Loved visiting Dubai!")])
+        with Store(self.db_path) as s:
+            r_held = s.db.execute("SELECT status FROM agent_actions WHERE action_id=?", (held_link,)).fetchone()
+            r_free = s.db.execute("SELECT status FROM agent_actions WHERE action_id=?", (free_comment,)).fetchone()
+            self.assertEqual(r_held["status"], "approved")
+            self.assertEqual(r_free["status"], "posted")
+
 
 if __name__ == "__main__":
     unittest.main()

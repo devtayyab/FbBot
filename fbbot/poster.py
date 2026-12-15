@@ -13,7 +13,8 @@ from .browser import ensure_logged_in
 # aria-label words of the comment box in common Facebook languages.
 # Add yours in config.yaml under post.comment_box_labels if it is missing.
 COMMENT_WORDS = [
-    "comment", "kommentar", "kommentieren", "comentario", "comentar", "commentaire",
+    "comment", "answer", "write an answer", "public comment",
+    "kommentar", "kommentieren", "comentario", "comentar", "commentaire",
     "commento", "yorum", "تعليق", "تبصرہ", "تبصرہ کریں",
 ]
 LIKE_WORDS = [
@@ -44,8 +45,47 @@ def _label(box: Locator) -> str:
     )
 
 
-def _find_comment_box(page: Page, pattern: re.Pattern) -> Locator | None:
-    boxes = page.locator('div[role="textbox"][contenteditable="true"]')
+def _get_post_scope(page: Page) -> Page | Locator:
+    """Return the active post modal dialog when Facebook opens a post in an overlay, else page."""
+    try:
+        dialogs = page.locator('div[role="dialog"]')
+        best = None
+        for i in range(dialogs.count()):
+            d = dialogs.nth(i)
+            if not d.is_visible():
+                continue
+            aria = (d.get_attribute("aria-label") or "").lower()
+            if any(w in aria for w in ("messenger", "notification", "chat")):
+                continue
+            try:
+                txt_len = len(d.inner_text() or "")
+            except Exception:
+                continue
+            if txt_len > 100:
+                # Keep the last matching dialog (innermost post modal).
+                best = d
+        if best is not None:
+            return best
+    except Exception:
+        pass
+    return page
+
+
+def _scroll_scope(page: Page, scope: Page | Locator, dy: int = 750) -> None:
+    """Scroll inside the post modal dialog when present, otherwise scroll the page."""
+    try:
+        if scope is not page:
+            box = scope.bounding_box()
+            if box:
+                page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    except Exception:
+        pass
+    page.mouse.wheel(0, dy)
+    page.wait_for_timeout(1_200)
+
+
+def _find_comment_box(scope: Page | Locator, pattern: re.Pattern) -> Locator | None:
+    boxes = scope.locator('div[role="textbox"][contenteditable="true"]')
     for i in range(boxes.count()):
         box = boxes.nth(i)
         if not box.is_visible():
@@ -58,9 +98,9 @@ def _find_comment_box(page: Page, pattern: re.Pattern) -> Locator | None:
     return None
 
 
-def _find_comment_button(page: Page, pattern: re.Pattern) -> Locator | None:
+def _find_comment_button(scope: Page | Locator, pattern: re.Pattern) -> Locator | None:
     """The "Comment" action button, not the "12 comments" counter or a chat button."""
-    buttons = page.get_by_role("button", name=pattern)
+    buttons = scope.get_by_role("button", name=pattern)
     for i in range(min(buttons.count(), 15)):
         button = buttons.nth(i)
         if not button.is_visible():
@@ -72,35 +112,193 @@ def _find_comment_button(page: Page, pattern: re.Pattern) -> Locator | None:
     return None
 
 
-def _find_comment_container(page: Page, target_comment_text: str) -> tuple[Locator, str]:
-    """Scroll to find a comment matching target_comment_text and return its container locator."""
+_EXPAND_REPLIES_RE = re.compile(
+    r"view\s+more\s+comments|view\s+previous\s+comments|more\s+comments|view\s+all\s+.*comments|"
+    r"view\s+(?:all\s+)?(?:\d+\s+)?(?:more\s+)?repl(?:y|ies)|"
+    r"^\d+\s+(?:more\s+)?repl(?:y|ies)$|"
+    r"replied\s*[·•]\s*\d+\s*repl(?:y|ies)",
+    re.I,
+)
+_EXPAND_TEXT_RE = re.compile(
+    r"^(?:view\s+(?:all\s+)?(?:\d+\s+)?(?:more\s+)?)?repl(?:y|ies)$|"
+    r"^\d+\s+(?:more\s+)?repl(?:y|ies)$|"
+    r"^view\s+(?:more|previous)\s+comments$|"
+    r"replied\s*[·•]\s*\d+\s*repl(?:y|ies)$",
+    re.I,
+)
+
+
+def _comment_snippets(target_comment_text: str) -> list[str]:
+    """Build ordered fallback prefixes for matching a Facebook comment."""
     clean = " ".join(target_comment_text.strip().split())
     snippets = [clean[:45]]
-    if len(clean) > 25:
-        snippets.append(clean[:25])
+    for candidate in (
+        clean[:25] if len(clean) > 25 else "",
+        re.split(r"[\u2013\u2014]", clean, maxsplit=1)[0].strip()[:40],
+        clean.replace("'", "\u2019")[:45] if "'" in clean else "",
+        clean.replace("\u2019", "'")[:45] if "\u2019" in clean else "",
+    ):
+        if candidate and len(candidate) >= 12 and candidate not in snippets:
+            snippets.append(candidate)
+    return snippets
+
+
+def _locate_visible_snippet(scope: Page | Locator, snippets: list[str]) -> tuple[Locator | None, str]:
+    for snip in snippets:
+        candidates = scope.get_by_text(snip, exact=False)
+        for i in range(candidates.count()):
+            cand = candidates.nth(i)
+            try:
+                if cand.is_visible():
+                    return cand, snip
+            except Exception:
+                continue
+    return None, snippets[0]
+
+
+def _switch_to_all_comments(page: Page, scope: Page | Locator) -> None:
+    """Switch 'Most relevant' / 'Top comments' dropdown inside scope to 'All comments'."""
+    try:
+        filter_btn = scope.get_by_role("button", name=re.compile(r"most relevant|top comments", re.I)).first
+        if not (filter_btn.count() and filter_btn.is_visible()):
+            return
+        filter_btn.click(timeout=5_000)
+        page.wait_for_timeout(1_200)
+        picked = False
+        menuitems = page.get_by_role("menuitem")
+        # Prefer "All comments" strictly before "Newest" so replies aren't skipped/reordered.
+        for pat in (re.compile(r"^all comments\b", re.I), re.compile(r"^newest\b", re.I)):
+            for i in range(menuitems.count()):
+                item = menuitems.nth(i)
+                try:
+                    if pat.match((item.inner_text() or "").strip()):
+                        item.click(timeout=6_000, force=True)
+                        picked = True
+                        break
+                except Exception:
+                    continue
+            if picked:
+                break
+        if not picked:
+            alt = page.get_by_text(re.compile(r"^all comments$", re.I)).first
+            if alt.count() and alt.is_visible():
+                alt.click(timeout=6_000, force=True)
+                picked = True
+        if picked:
+            page.wait_for_timeout(4_500)
+    except Exception:
+        pass
+
+
+def _click_expand_control(page: Page, el: Locator) -> bool:
+    try:
+        if not el.is_visible():
+            return False
+        label = (el.get_attribute("aria-label") or el.inner_text() or "").strip()
+        if not label or re.fullmatch(r"reply", label, re.I) or "hide" in label.lower() or BLOCK_WORDS.search(label):
+            return False
+        try:
+            el.scroll_into_view_if_needed(timeout=2_500)
+        except Exception:
+            pass
+        try:
+            el.click(timeout=3_000)
+        except Exception:
+            el.click(timeout=3_000, force=True)
+        page.wait_for_timeout(1_400)
+        return True
+    except Exception:
+        return False
+
+
+def _expand_comments(
+    page: Page,
+    scope: Page | Locator | None = None,
+    include_filter: bool = True,
+    snippets: list[str] | None = None,
+    max_clicks: int = 16,
+) -> None:
+    """Switch 'Most relevant' to 'All comments' and recursively expand nested reply threads inside scope."""
+    target = scope if scope is not None else _get_post_scope(page)
+    if include_filter:
+        _switch_to_all_comments(page, target)
+
+    # Multi-pass click loop so Level-2 nested "View 1 reply" revealed by Level-1 clicks also opens.
+    total_clicks = 0
+    stuck_attempts: dict[str, int] = {}
+    while total_clicks < max_clicks:
+        if snippets:
+            found, _ = _locate_visible_snippet(target, snippets)
+            if found is not None:
+                return
+        clicked_this_pass = False
+        for loc in (
+            target.get_by_role("button", name=_EXPAND_REPLIES_RE),
+            target.get_by_text(_EXPAND_TEXT_RE),
+        ):
+            try:
+                count = min(loc.count(), 18)
+            except Exception:
+                continue
+            for i in range(count):
+                if total_clicks >= max_clicks:
+                    break
+                el = loc.nth(i)
+                try:
+                    raw_label = (el.get_attribute("aria-label") or el.inner_text() or "").strip()
+                except Exception:
+                    continue
+                if not raw_label or re.fullmatch(r"reply", raw_label, re.I) or "hide" in raw_label.lower():
+                    continue
+                try:
+                    box = el.bounding_box()
+                    key = f"{raw_label[:40]}@{int(box['y'] // 25) if box else i}"
+                except Exception:
+                    key = f"{raw_label[:40]}#{i}"
+                if stuck_attempts.get(key, 0) >= 2:
+                    continue
+                if _click_expand_control(page, el):
+                    stuck_attempts[key] = stuck_attempts.get(key, 0) + 1
+                    total_clicks += 1
+                    clicked_this_pass = True
+                    break  # Re-query fresh locators after DOM mutates.
+            if clicked_this_pass:
+                break
+        if not clicked_this_pass:
+            break
+
+
+def _find_comment_container(
+    page: Page,
+    target_comment_text: str,
+    scope: Page | Locator | None = None,
+) -> tuple[Locator, str]:
+    """Scroll and expand comment threads (including multi-level nested replies) inside the post modal."""
+    target = scope if scope is not None else _get_post_scope(page)
+    snippets = _comment_snippets(target_comment_text)
+
+    _expand_comments(page, scope=target, include_filter=True, snippets=snippets)
 
     target_el = None
     matched_snippet = snippets[0]
-    for _ in range(5):
-        for snip in snippets:
-            candidates = page.get_by_text(snip, exact=False)
-            for i in range(candidates.count()):
-                cand = candidates.nth(i)
-                if cand.is_visible():
-                    target_el = cand
-                    matched_snippet = snip
-                    break
-            if target_el is not None:
-                break
+    for attempt in range(7):
+        target_el, matched_snippet = _locate_visible_snippet(target, snippets)
         if target_el is not None:
             break
-        page.mouse.wheel(0, 1_500)
-        page.wait_for_timeout(1_500)
+        if attempt in (1, 3, 5):
+            _expand_comments(page, scope=target, include_filter=False, snippets=snippets, max_clicks=10)
+            target_el, matched_snippet = _locate_visible_snippet(target, snippets)
+            if target_el is not None:
+                break
+        _scroll_scope(page, target, 800)
 
     if target_el is None or not target_el.is_visible():
         raise PostError(f"Target comment '{snippets[0]}' not found on page")
 
-    target_el.scroll_into_view_if_needed()
+    try:
+        target_el.scroll_into_view_if_needed(timeout=3_000)
+    except Exception:
+        pass
     page.wait_for_timeout(800)
 
     # Closest role="article" ancestor is the comment itself (not the outer post).
@@ -211,14 +409,18 @@ def post_comment(
     words = [w.strip() for w in COMMENT_WORDS + list(extra_labels or []) if w and w.strip()]
     pattern = re.compile("|".join(re.escape(w) for w in words), re.I)
     with _open_post_page(ctx, url, agent_id=agent_id) as page:
-        box = _find_comment_box(page, pattern)
+        scope = _get_post_scope(page)
+        box = _find_comment_box(scope, pattern)
         if box is None:
             # Some layouts only show the box after pressing the "Comment" button.
-            button = _find_comment_button(page, pattern)
+            button = _find_comment_button(scope, pattern)
             if button is not None:
                 button.click()
                 page.wait_for_timeout(2_000)
-                box = _find_comment_box(page, pattern)
+                box = _find_comment_box(scope, pattern)
+        if box is None and scope is not page:
+            # Fallback to whole page only if modal detection missed the active box.
+            box = _find_comment_box(page, pattern)
         if box is None:
             raise PostError("comment box not found (comments off, or your language is missing in comment_box_labels)")
 

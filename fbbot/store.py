@@ -503,7 +503,8 @@ class Store:
         if agent_id:
             sql += " AND a.agent_id = ?"
             params.append(agent_id)
-        sql += " ORDER BY a.action_id"
+        # Finish active threads (Step 3 link replies & supporter replies) before opening new Step 1 comments.
+        sql += " ORDER BY CASE WHEN a.action_type IN ('reply', 'like_and_reply') THEN 0 ELSE 1 END, a.action_id"
         return self.db.execute(sql, params).fetchall()
 
     def due_actions(self, agent_id: str | None = None) -> list[sqlite3.Row]:
@@ -521,7 +522,8 @@ class Store:
         if agent_id:
             sql += " AND a.agent_id = ?"
             params.append(agent_id)
-        sql += " ORDER BY a.action_id"
+        # Finish active threads (Step 3 link replies & supporter replies) before opening new Step 1 comments.
+        sql += " ORDER BY CASE WHEN a.action_type IN ('reply', 'like_and_reply') THEN 0 ELSE 1 END, a.action_id"
         return self.db.execute(sql, params).fetchall()
 
     def waiting_delay_count(self, agent_id: str) -> int:
@@ -632,6 +634,20 @@ class Store:
             """SELECT COUNT(*) FROM agent_actions
                WHERE agent_id = ? AND executed_at IS NOT NULL
                  AND action_type IN ('comment', 'reply', 'like_and_reply', 'like')
+                 AND substr(executed_at, 1, 10) = ?""",
+            (agent_id, today),
+        ).fetchone()
+        return row[0] if row else 0
+
+    def link_replies_today_by_agent(self, agent_id: str) -> int:
+        """Count actions containing an external URL posted by agent_id today."""
+        today = dt.date.today().isoformat()
+        row = self.db.execute(
+            """SELECT COUNT(*) FROM agent_actions
+               WHERE agent_id = ? AND executed_at IS NOT NULL
+                 AND action_type IN ('comment', 'reply', 'like_and_reply')
+                 AND (lower(COALESCE(content, '')) LIKE '%http://%'
+                      OR lower(COALESCE(content, '')) LIKE '%https://%')
                  AND substr(executed_at, 1, 10) = ?""",
             (agent_id, today),
         ).fetchone()

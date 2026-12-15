@@ -83,6 +83,157 @@ def _resolve_agents(cfg: dict, args) -> tuple[dict[str, dict], list[str]]:
     return all_agents, available_ids
 
 
+def _find_chained_action(store: Store, post_id: str, agent_id: str, target_action_id: int | None):
+    if target_action_id is None:
+        return None
+    return store.db.execute(
+        """SELECT * FROM agent_actions
+           WHERE post_id = ? AND agent_id = ? AND target_action_id = ?
+           ORDER BY action_id LIMIT 1""",
+        (post_id, agent_id, target_action_id),
+    ).fetchone()
+
+
+def _auto_status(agent_cfg: dict, confidence: str) -> tuple[str, str | None]:
+    auto = bool(agent_cfg["post"]["auto_post"])
+    min_rank = CONFIDENCE_RANK[agent_cfg["post"]["auto_post_min_confidence"]]
+    approved = auto and CONFIDENCE_RANK[confidence] >= min_rank
+    return ("approved", "auto") if approved else ("pending", None)
+
+
+def _plan_funnel_chain(
+    store: Store,
+    post_id: str,
+    post_text: str,
+    agents: dict[str, dict],
+    drafters: dict,
+    primary_info: dict,
+) -> int:
+    """Plan the 4-step thread: primary (no link) -> asker (like+ask) -> primary (reply+link) -> endorser (like+praise)."""
+    primary_id = primary_info.get("agent_id", "default")
+    act1_id = primary_info.get("action_id")
+    primary_comment = primary_info.get("content") or ""
+    if not act1_id or not primary_comment or primary_id not in agents:
+        return 0
+
+    asker_id = None
+    endorser_id = None
+    for aid, acfg in agents.items():
+        if aid == primary_id:
+            continue
+        step = str((acfg.get("collaboration") or {}).get("funnel_step") or "").strip().lower()
+        if step == "ask_service" and asker_id is None:
+            asker_id = aid
+        elif step == "endorse" and endorser_id is None:
+            endorser_id = aid
+    if not asker_id:
+        return 0
+
+    created = 0
+    # Step 2: asker likes & asks which service primary suggests (no link)
+    act2_row = _find_chained_action(store, post_id, asker_id, act1_id)
+    if act2_row is None:
+        asker_cfg = agents[asker_id]
+        collab = drafters[asker_id].analyze_funnel_step(
+            post_text=post_text, step="ask_service", primary_comment=primary_comment
+        )
+        if not collab or collab.action == "skip" or not collab.reply:
+            return created
+        delay2 = int((asker_cfg.get("collaboration") or {}).get("min_delay_after_primary_mins", 15))
+        status2, by2 = _auto_status(asker_cfg, collab.confidence)
+        act2_id = store.add_action(
+            post_id=post_id,
+            agent_id=asker_id,
+            action_type="like_and_reply",
+            content=collab.reply,
+            target_action_id=act1_id,
+            target_agent_id=primary_id,
+            target_comment_text=primary_comment,
+            confidence=collab.confidence,
+            analysis=collab.model_dump(),
+            status=status2,
+            approved_by=by2,
+            delay_minutes=delay2,
+        )
+        created += 1
+        _log(f"  -> [{asker_id}] Step 2 LIKE+ASK (delay {delay2}m): '{collab.reply}'")
+        act2_content = collab.reply
+    else:
+        act2_id = act2_row["action_id"]
+        act2_content = act2_row["content"] or ""
+        if act2_row["status"] in ("skipped", "failed"):
+            return created
+
+    # Step 3: primary replies to asker recommending brand + website link
+    act3_row = _find_chained_action(store, post_id, primary_id, act2_id)
+    if act3_row is None:
+        prim_cfg = agents[primary_id]
+        collab3 = drafters[primary_id].analyze_funnel_step(
+            post_text=post_text,
+            step="recommend_link",
+            primary_comment=primary_comment,
+            question_reply=act2_content,
+        )
+        if not collab3 or collab3.action == "skip" or not collab3.reply:
+            return created
+        delay3 = int((prim_cfg.get("collaboration") or {}).get("reply_delay_mins", 8))
+        status3, by3 = _auto_status(prim_cfg, collab3.confidence)
+        act3_id = store.add_action(
+            post_id=post_id,
+            agent_id=primary_id,
+            action_type="reply",
+            content=collab3.reply,
+            target_action_id=act2_id,
+            target_agent_id=asker_id,
+            target_comment_text=act2_content,
+            confidence=collab3.confidence,
+            analysis=collab3.model_dump(),
+            status=status3,
+            approved_by=by3,
+            delay_minutes=delay3,
+        )
+        created += 1
+        _log(f"  -> [{primary_id}] Step 3 REPLY+LINK (delay {delay3}m): '{collab3.reply}'")
+        act3_content = collab3.reply
+    else:
+        act3_id = act3_row["action_id"]
+        act3_content = act3_row["content"] or ""
+        if act3_row["status"] in ("skipped", "failed"):
+            return created
+
+    # Step 4: endorser likes & replies praising services (no link)
+    if endorser_id and _find_chained_action(store, post_id, endorser_id, act3_id) is None:
+        end_cfg = agents[endorser_id]
+        collab4 = drafters[endorser_id].analyze_funnel_step(
+            post_text=post_text,
+            step="endorse",
+            primary_comment=primary_comment,
+            question_reply=act2_content,
+            recommendation_reply=act3_content,
+        )
+        if collab4 and collab4.action != "skip" and collab4.reply:
+            delay4 = int((end_cfg.get("collaboration") or {}).get("min_delay_after_primary_mins", 15))
+            status4, by4 = _auto_status(end_cfg, collab4.confidence)
+            store.add_action(
+                post_id=post_id,
+                agent_id=endorser_id,
+                action_type="like_and_reply",
+                content=collab4.reply,
+                target_action_id=act3_id,
+                target_agent_id=primary_id,
+                target_comment_text=act3_content,
+                confidence=collab4.confidence,
+                analysis=collab4.model_dump(),
+                status=status4,
+                approved_by=by4,
+                delay_minutes=delay4,
+            )
+            created += 1
+            _log(f"  -> [{endorser_id}] Step 4 LIKE+ENDORSE (delay {delay4}m): '{collab4.reply}'")
+
+    return created
+
+
 def _coordinate_post(
     store: Store,
     post_id: str,
@@ -93,11 +244,15 @@ def _coordinate_post(
 ) -> int:
     """Let the other agents check a teammate's approved/posted comment.
 
-    A teammate never likes or simply agrees: it acts only when its notes give a more accurate
-    answer (standalone comment, or a correcting threaded reply). Otherwise it skips.
+    In `conversation_funnel` mode, chains: primary (no link) -> asker (like+ask) ->
+    primary (reply+link) -> endorser (like+praise, no link).
     """
     primary_content = primary_info["content"]
     primary_owner = primary_info.get("agent_id", "default")
+    primary_cfg = agents.get(primary_owner, {})
+    if (primary_cfg.get("promotion") or {}).get("style") == "conversation_funnel":
+        return _plan_funnel_chain(store, post_id, post_text, agents, drafters, primary_info)
+
     primary_action_id = primary_info.get("action_id")
     primary_name = agents.get(primary_owner, {}).get("name", primary_owner)
     created_count = 0
@@ -108,6 +263,9 @@ def _coordinate_post(
 
         sec_cfg = agents[sec_id]
         collab_cfg = sec_cfg.get("collaboration", {})
+        peer_mode = str(
+            collab_cfg.get("peer_mode") or ("support" if sec_cfg.get("role") == "supporter" else "accuracy")
+        ).strip().lower()
         existing_replies = store.get_existing_replies(post_id)
 
         try:
@@ -117,6 +275,7 @@ def _coordinate_post(
                 primary_agent_name=primary_name,
                 existing_replies=existing_replies,
                 peer=True,
+                peer_mode=peer_mode,
             )
         except Exception as exc:
             if isinstance(exc, sec_drafter.setup_errors):
@@ -136,13 +295,19 @@ def _coordinate_post(
             continue
 
         action = collab.action
-        # Respect the agent's feature flags. Between teammates only 'comment' and 'reply' exist.
-        if action == "comment" and not collab_cfg.get("allow_better_comment", True):
-            action = "reply"
-        if action == "reply" and not collab_cfg.get("allow_reply", True):
-            action = "skip"
-        if action not in ("comment", "reply"):
-            action = "skip"
+        if peer_mode == "support":
+            if action == "like_and_reply" and not collab_cfg.get("allow_like_and_reply", True):
+                action = "reply" if collab_cfg.get("allow_reply", True) else ("like" if collab_cfg.get("allow_like", True) else "skip")
+            if action not in ("like_and_reply", "reply", "like"):
+                action = "skip"
+        else:
+            # Respect the agent's feature flags. Between accuracy-mode teammates only 'comment' and 'reply' exist.
+            if action == "comment" and not collab_cfg.get("allow_better_comment", True):
+                action = "reply"
+            if action == "reply" and not collab_cfg.get("allow_reply", True):
+                action = "skip"
+            if action not in ("comment", "reply"):
+                action = "skip"
 
         if action == "skip":
             store.add_action(
@@ -189,7 +354,9 @@ def _coordinate_post(
         created_count += 1
         labels = {
             "comment": f"MORE ACCURATE COMMENT: '{content}'",
-            "reply": f"CORRECTING REPLY: '{content}'",
+            "reply": f"REPLY: '{content}'",
+            "like_and_reply": f"LIKE + REPLY: '{content}'",
+            "like": "LIKE",
         }
         _log(f"  -> [{sec_id}] Planned {labels.get(action, action)} on [{primary_name}] (delay {delay_mins}m)")
 
@@ -446,13 +613,19 @@ def cmd_scan(cfg: dict, args) -> None:
             print(f"Retrying {stale} post(s) left unfinished by an interrupted scan.")
         known_ids = store.known_post_ids()
 
-    # Build per-agent group list
+    # Build per-agent group list (skip supporter agents unless explicitly forced via --agent)
     agent_groups: dict[str, list[str]] = {}
-    for aid in target_ids:
+    scan_ids = [aid for aid in target_ids if forced_agent or agents[aid].get("groups")]
+    if not scan_ids:
+        print("No agents have groups assigned to scan.")
+        return
+    for aid in scan_ids:
         if forced_agent and all_groups_flag:
             agent_groups[aid] = list(cfg["groups"])
         else:
             agent_groups[aid] = list(agents[aid]["groups"])
+    target_ids = scan_ids
+    workers = max(1, min(workers, len(target_ids)))
 
     # Initialize drafters once up-front to fail fast on bad API keys
     drafters = {aid: Drafter(agents[aid]) for aid in agents}
@@ -503,12 +676,19 @@ def cmd_scan(cfg: dict, args) -> None:
         for d in drafters.values():
             d.store = store
         if len(agents) > 1:
+            setup_errs = tuple({e for d in drafters.values() for e in getattr(d, "setup_errors", ())})
             for row in store.posts_ready_for_collaboration():
                 primary_info = store.get_primary_comment(row["post_id"], include_pending=False)
                 if primary_info:
-                    coordinated_actions += _coordinate_post(
-                        store, row["post_id"], row["text"], agents, drafters, primary_info
-                    )
+                    try:
+                        coordinated_actions += _coordinate_post(
+                            store, row["post_id"], row["text"], agents, drafters, primary_info
+                        )
+                    except Exception as exc:
+                        if setup_errs and isinstance(exc, setup_errs):
+                            raise
+                        totals["errors"] += 1
+                        _log(f"  collaboration skipped for {row['post_id']}: {exc!r}")
         pending = len(store.pending_actions())
 
     print(
@@ -641,9 +821,33 @@ def _post_agent_worker(agent_id: str, agent_cfg: dict, dry_run: bool) -> tuple[i
             return 0, []
 
         room_today = pc["max_per_day"] - store.posted_today_by_agent(agent_id)
-        batch = due[: max(0, min(pc["max_per_run"], room_today))]
-        if not batch:
+        if room_today <= 0:
             _log(f"[{agent_id}] Daily limit ({pc['max_per_day']}) reached; {len(due)} waiting.")
+            return 0, []
+
+        max_links = pc.get("max_link_replies_per_day")
+        links_left = None
+        if max_links is not None:
+            links_left = max(0, int(max_links) - store.link_replies_today_by_agent(agent_id))
+
+        filtered_due = []
+        skipped_for_link_cap = 0
+        for act in due:
+            txt_low = (act["content"] or "").lower()
+            has_link = "http://" in txt_low or "https://" in txt_low
+            if has_link and links_left is not None:
+                if links_left <= 0:
+                    skipped_for_link_cap += 1
+                    continue
+                links_left -= 1
+            filtered_due.append(act)
+            if len(filtered_due) >= min(pc["max_per_run"], room_today):
+                break
+
+        if skipped_for_link_cap:
+            _log(f"[{agent_id}] Link reply daily cap ({max_links}) reached; holding {skipped_for_link_cap} link reply(s) until tomorrow.")
+        batch = filtered_due
+        if not batch:
             return 0, []
 
         _log(f"\n--- Posting batch for [{agent_id}] ({len(batch)} actions) ---")
@@ -832,9 +1036,11 @@ def _post_legacy(cfg: dict, args, store: Store, approved: list) -> None:
 # ---- run / loop / status / try ---------------------------------------------
 
 def cmd_run(cfg: dict, args) -> None:
-    """One hourly cycle: scan for new posts and coordinate actions, then execute due actions."""
+    """One cycle: scan for new posts and coordinate drafts, then execute due actions."""
     print(f"=== {dt.datetime.now():%Y-%m-%d %H:%M} ===")
     cmd_scan(cfg, args)
+    # Give persistent Chrome profile locks a moment to release on Windows before reopening for posting.
+    time.sleep(10)
     cmd_post(cfg, args)
 
 

@@ -54,6 +54,7 @@ DEFAULTS: dict = {
         "max_reply_words": 40,
     },
     "promotion": {
+        "style": "guide",          # guide | casual_referral | conversation_funnel
         "website_url": "",         # Tourism website URL added to replies
         "website_name": "",        # Optional brand/website label
         "include_link": "always",  # always | natural | off
@@ -192,6 +193,10 @@ def load_config(require_groups: bool = True, require_destination: bool | None = 
     if include_link not in ("always", "natural", "off"):
         raise SystemExit("promotion.include_link in config.yaml must be always, natural, or off.")
     cfg["promotion"]["include_link"] = include_link
+    promo_style = str(cfg.get("promotion", {}).get("style", "guide")).strip().lower()
+    if promo_style not in ("guide", "casual_referral", "conversation_funnel"):
+        raise SystemExit("promotion.style in config.yaml must be guide, casual_referral, or conversation_funnel.")
+    cfg["promotion"]["style"] = promo_style
     parse_proxy(cfg.get("proxy"))
     for path in (DATA, DEBUG_DIR, LOG_DIR):
         path.mkdir(parents=True, exist_ok=True)
@@ -262,16 +267,24 @@ def get_agent_config(cfg: dict, agent_id: str, agent_ids: list[str] | None = Non
         context=f"agents.{agent_id}.post.auto_post_min_confidence",
     )
 
+    role = str(agent_overrides.get("role", "primary")).strip().lower()
+    if role not in ("primary", "supporter"):
+        role = "primary"
+
     # Resolve groups: explicit per-agent groups/groups_file take precedence;
-    # otherwise shard global groups evenly across agents that share the global pool.
+    # supporter agents only engage on primary agents' comments unless given own groups;
+    # otherwise shard global groups evenly across primary agents sharing the global pool.
     if agent_overrides.get("groups") or agent_overrides.get("groups_file"):
         resolved_groups = _load_groups_source(agent_overrides.get("groups"), agent_overrides.get("groups_file"))
+    elif role == "supporter":
+        resolved_groups = []
     else:
         global_groups = _load_groups_source(base.get("groups"), base.get("groups_file"))
         all_ids = agent_ids or list(configured_agents.keys()) or [agent_id]
         shared_ids = [
             aid for aid in all_ids
-            if not ((configured_agents.get(aid) or {}).get("groups") or (configured_agents.get(aid) or {}).get("groups_file"))
+            if str((configured_agents.get(aid) or {}).get("role", "primary")).strip().lower() != "supporter"
+            and not ((configured_agents.get(aid) or {}).get("groups") or (configured_agents.get(aid) or {}).get("groups_file"))
         ]
         if scan_cfg.get("shard_groups", True) and len(shared_ids) > 1 and agent_id in shared_ids:
             idx = shared_ids.index(agent_id)
@@ -283,6 +296,7 @@ def get_agent_config(cfg: dict, agent_id: str, agent_ids: list[str] | None = Non
 
     return {
         "agent_id": agent_id,
+        "role": role,
         "name": agent_overrides.get("name", agent_id),
         "persona": agent_overrides.get("persona", base.get("persona")),
         "destination": base.get("destination", ""),
