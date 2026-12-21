@@ -67,6 +67,13 @@ DEFAULTS: dict = {
         "max_avoid_rules": 3,
         "dataset_path": "data/training_dataset.jsonl",
     },
+    "notifications": {
+        "enabled": False,          # Set true in config.yaml to monitor client replies on FB Notifications
+        "auto_post": False,        # True = auto-approve & post client replies; False = Dashboard review first
+        "max_per_cycle": 5,        # Max client notifications processed per cycle
+        "max_replies_per_day": 10, # Independent daily cap for inbound client replies
+        "ignore_authors": [],      # Team FB display names to ignore (prevents loops between own agents)
+    },
 }
 HISTORY_CSV = DATA / "comment_history.csv"
 TRAINING_DATASET_PATH = DATA / "training_dataset.jsonl"
@@ -296,6 +303,7 @@ def get_agent_config(cfg: dict, agent_id: str, agent_ids: list[str] | None = Non
 
     return {
         "agent_id": agent_id,
+        "enabled": bool(agent_overrides.get("enabled", True)),
         "role": role,
         "name": agent_overrides.get("name", agent_id),
         "persona": agent_overrides.get("persona", base.get("persona")),

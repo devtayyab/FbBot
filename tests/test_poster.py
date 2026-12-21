@@ -122,6 +122,15 @@ class PosterHelperTests(unittest.TestCase):
         self.assertEqual(all_comments.clicked, [("All comments\nShow all comments, including potential spam.", True)])
         self.assertEqual(newest.clicked, [])
 
+    def test_expand_comments_stops_when_deadline_expired(self):
+        import time
+        from fbbot.poster import _expand_comments
+
+        filter_btn = _FakeLocator(text="Most relevant")
+        page = _FakePage(filter_btn=filter_btn)
+        _expand_comments(page, scope=page, include_filter=True, deadline=time.monotonic() - 1.0)
+        self.assertEqual(filter_btn.clicked, [])
+
 
 if __name__ == "__main__":
     unittest.main()

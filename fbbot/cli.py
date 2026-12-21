@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import datetime as dt
+import json
 import pathlib
 import random
 import subprocess
@@ -119,13 +120,15 @@ def _plan_funnel_chain(
     asker_id = None
     endorser_id = None
     for aid, acfg in agents.items():
-        if aid == primary_id:
+        if aid == primary_id or not acfg.get("enabled", True):
             continue
         step = str((acfg.get("collaboration") or {}).get("funnel_step") or "").strip().lower()
         if step == "ask_service" and asker_id is None:
             asker_id = aid
         elif step == "endorse" and endorser_id is None:
             endorser_id = aid
+    if not asker_id and endorser_id:
+        asker_id, endorser_id = endorser_id, None
     if not asker_id:
         return 0
 
@@ -448,8 +451,10 @@ def _process_new_post(
                 existing_replies=[c["text"] for c in ext_comments if c is not first_ext],
             )
         except Exception as exc:
+            from .drafter import RateLimitCooldown
+
             store.discard_post(post_id)
-            if isinstance(exc, drafter.setup_errors):
+            if isinstance(exc, (drafter.setup_errors, RateLimitCooldown)):
                 raise
             stats["errors"] = 1
             _log(f"  [{agent_id}] drafting failed, will retry next scan: {exc!r}")
@@ -495,8 +500,10 @@ def _process_new_post(
     try:
         analysis = drafter.analyze(post["text"], first_time_poster=first_time)
     except Exception as exc:
+        from .drafter import RateLimitCooldown
+
         store.discard_post(post_id)
-        if isinstance(exc, drafter.setup_errors):
+        if isinstance(exc, (drafter.setup_errors, RateLimitCooldown)):
             raise
         stats["errors"] = 1
         _log(f"  [{agent_id}] drafting failed, will retry next scan: {exc!r}")
@@ -542,7 +549,7 @@ def _scan_agent_worker(
     debug: bool,
 ) -> dict[str, int]:
     """Scan all groups assigned to one agent using its own browser profile and proxy."""
-    from .drafter import Drafter
+    from .drafter import Drafter, RateLimitCooldown
     from .scraper import scrape_group
 
     totals = {"new": 0, "drafted": 0, "auto_approved": 0, "errors": 0, "groups": 0}
@@ -554,9 +561,12 @@ def _scan_agent_worker(
     scrolls = int(agent_cfg["scan"]["scrolls"])
     stop_after_seen = int(agent_cfg["scan"].get("stop_after_seen", 3))
 
+    cooldown_active = False
     with Store() as store, _browser(agent_cfg, agent_id=agent_id) as ctx:
         drafter.store = store
         for idx, group_url in enumerate(groups, 1):
+            if cooldown_active:
+                break
             _log(f"[{agent_id}] Scanning ({idx}/{len(groups)}): {group_url}")
             try:
                 posts = scrape_group(
@@ -587,6 +597,11 @@ def _scan_agent_worker(
                     delta = _process_new_post(
                         store, drafter, agent_id, agent_cfg, group_url, post, max_age, baseline
                     )
+                except RateLimitCooldown as exc:
+                    totals["errors"] += 1
+                    cooldown_active = True
+                    _log(f"  [{agent_id}] {exc} — pausing further group scanning this cycle")
+                    break
                 except drafter.setup_errors as exc:
                     raise SystemExit(f"AI model setup problem for {agent_id} (check API key/model): {exc}")
                 for k, v in delta.items():
@@ -597,7 +612,7 @@ def _scan_agent_worker(
 
 
 def cmd_scan(cfg: dict, args) -> None:
-    from .drafter import Drafter
+    from .drafter import Drafter, RateLimitCooldown
 
     agents, target_ids = _resolve_agents(cfg, args)
     forced_agent = getattr(args, "agent", None)
@@ -684,11 +699,26 @@ def cmd_scan(cfg: dict, args) -> None:
                         coordinated_actions += _coordinate_post(
                             store, row["post_id"], row["text"], agents, drafters, primary_info
                         )
+                    except RateLimitCooldown as exc:
+                        totals["errors"] += 1
+                        _log(f"  collaboration paused: {exc}")
+                        break
                     except Exception as exc:
                         if setup_errs and isinstance(exc, setup_errs):
                             raise
                         totals["errors"] += 1
                         _log(f"  collaboration skipped for {row['post_id']}: {exc!r}")
+        if (cfg.get("notifications") or {}).get("enabled"):
+            try:
+                time.sleep(8)
+                notif_queued = _check_notifications_for_primary(cfg, store, agents, drafters)
+                coordinated_actions += notif_queued
+            except NotLoggedIn as exc:
+                totals["errors"] += 1
+                _log(f"  notification check skipped (login needed): {exc}")
+            except Exception as exc:
+                totals["errors"] += 1
+                _log(f"  notification check skipped: {exc!r}")
         pending = len(store.pending_actions())
 
     print(
@@ -829,17 +859,34 @@ def _post_agent_worker(agent_id: str, agent_cfg: dict, dry_run: bool) -> tuple[i
         links_left = None
         if max_links is not None:
             links_left = max(0, int(max_links) - store.link_replies_today_by_agent(agent_id))
+        max_client = (agent_cfg.get("notifications") or {}).get("max_replies_per_day")
+        client_left = None
+        if max_client is not None:
+            client_left = max(0, int(max_client) - store.client_replies_today_by_agent(agent_id))
 
         filtered_due = []
         skipped_for_link_cap = 0
         for act in due:
-            txt_low = (act["content"] or "").lower()
-            has_link = "http://" in txt_low or "https://" in txt_low
-            if has_link and links_left is not None:
-                if links_left <= 0:
-                    skipped_for_link_cap += 1
-                    continue
-                links_left -= 1
+            is_client_reply = False
+            raw_analysis = act["analysis"] if "analysis" in act.keys() else None
+            if raw_analysis:
+                try:
+                    is_client_reply = json.loads(raw_analysis).get("kind") == "client_reply"
+                except Exception:
+                    is_client_reply = False
+            if is_client_reply:
+                if client_left is not None:
+                    if client_left <= 0:
+                        continue
+                    client_left -= 1
+            else:
+                txt_low = (act["content"] or "").lower()
+                has_link = "http://" in txt_low or "https://" in txt_low
+                if has_link and links_left is not None:
+                    if links_left <= 0:
+                        skipped_for_link_cap += 1
+                        continue
+                    links_left -= 1
             filtered_due.append(act)
             if len(filtered_due) >= min(pc["max_per_run"], room_today):
                 break
@@ -921,6 +968,94 @@ def _post_agent_worker(agent_id: str, agent_cfg: dict, dry_run: bool) -> tuple[i
     return executed, newly_posted_primary
 
 
+def _check_notifications_for_primary(
+    cfg: dict,
+    store: Store,
+    agents: dict[str, dict],
+    drafters: dict,
+) -> int:
+    """Monitor primary agent's FB Notifications for real client replies and queue website suggestions."""
+    notif_cfg = cfg.get("notifications") or {}
+    if not notif_cfg.get("enabled"):
+        return 0
+    from .notifications import make_notif_key, scrape_reply_notifications, should_ignore_author
+
+    primary_id = None
+    for aid, acfg in agents.items():
+        if str(acfg.get("role") or "primary").strip().lower() == "primary":
+            primary_id = aid
+            break
+    if not primary_id:
+        primary_id = next(iter(agents), None)
+    if not primary_id:
+        return 0
+
+    ignore_list = list(notif_cfg.get("ignore_authors") or [])
+    for acfg in agents.values():
+        nm = str(acfg.get("name") or "").strip()
+        if nm and nm not in ignore_list:
+            ignore_list.append(nm)
+    ignore_set = {n.strip().lower() for n in ignore_list if n and n.strip()}
+
+    max_items = int(notif_cfg.get("max_per_cycle", 5))
+    auto_post = bool(notif_cfg.get("auto_post", False))
+    status = "approved" if auto_post else "pending"
+    approved_by = "auto" if auto_post else None
+
+    _log(f"[{primary_id}] Checking Facebook Notifications for client replies...")
+    with _browser(agents[primary_id], agent_id=primary_id) as ctx:
+        items = scrape_reply_notifications(
+            ctx, ignore_authors=ignore_list, max_items=max_items, agent_id=primary_id
+        )
+
+    queued = 0
+    for item in items:
+        post_id = item["post_id"]
+        author = item["author"]
+        raw_reply = item["reply_text"]
+        clean_reply = item.get("clean_reply_text") or raw_reply
+        key = make_notif_key(post_id, author, raw_reply)
+        if store.has_seen_notification(key):
+            continue
+        if should_ignore_author(author, ignore_set) or store.is_own_comment_text(clean_reply):
+            store.mark_notification_seen(key, post_id, author, raw_reply, "ignored_team")
+            continue
+
+        analysis = drafters[primary_id].analyze_client_reply(
+            post_text=item.get("post_text") or "",
+            client_name=author,
+            client_reply=clean_reply,
+        )
+        if not analysis or analysis.action == "skip" or not analysis.reply:
+            store.mark_notification_seen(key, post_id, author, raw_reply, "ignored_spam")
+            _log(f"  [{primary_id}] client reply skipped ({author}): {analysis.reason if analysis else 'empty'}")
+            continue
+
+        store.ensure_notification_post(post_id, item["post_url"], author_name=author, text=item.get("post_text") or "")
+        payload = analysis.model_dump()
+        payload["kind"] = "client_reply"
+        payload["client_name"] = author
+        act_id = store.add_action(
+            post_id=post_id,
+            agent_id=primary_id,
+            action_type="reply",
+            content=analysis.reply,
+            target_agent_id=author,
+            target_comment_text=raw_reply,
+            confidence=analysis.confidence,
+            analysis=payload,
+            status=status,
+            approved_by=approved_by,
+        )
+        store.mark_notification_seen(key, post_id, author, raw_reply, "queued", action_id=act_id)
+        queued += 1
+        _log(f"  + [{primary_id}] CLIENT REPLY queued for {author}: '{analysis.reply}'")
+
+    if not queued:
+        _log(f"  [{primary_id}] No new client replies found in notifications.")
+    return queued
+
+
 def _post_multi(cfg: dict, args, store: Store) -> None:
     agents, agents_to_run = _resolve_agents(cfg, args)
     target_agent = getattr(args, "agent", None)
@@ -932,10 +1067,22 @@ def _post_multi(cfg: dict, args, store: Store) -> None:
     newly_posted_primary_posts: list[str] = []
     login_failures: list[tuple[str, NotLoggedIn]] = []
 
-    if workers == 1 or len(agents_to_run) == 1:
-        for aid in agents_to_run:
+    notif_cfg = cfg.get("notifications") or {}
+    active_to_run = []
+    for aid in agents_to_run:
+        if not agents[aid].get("enabled", True):
+            _log(f"[{aid}] Paused (enabled: false) — skipping posting")
+            continue
+        active_to_run.append(aid)
+    if not active_to_run:
+        return
+    workers = max(1, min(workers, len(active_to_run)))
+
+    if workers == 1 or len(active_to_run) == 1:
+        for aid in active_to_run:
             try:
-                _, posted_ids = _post_agent_worker(aid, agents[aid], args.dry_run)
+                acfg = {**agents[aid], "notifications": notif_cfg}
+                _, posted_ids = _post_agent_worker(aid, acfg, args.dry_run)
                 newly_posted_primary_posts.extend(posted_ids)
             except NotLoggedIn as exc:
                 login_failures.append((aid, exc))
@@ -943,8 +1090,8 @@ def _post_multi(cfg: dict, args, store: Store) -> None:
     else:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futs = {
-                pool.submit(_post_agent_worker, aid, agents[aid], args.dry_run): aid
-                for aid in agents_to_run
+                pool.submit(_post_agent_worker, aid, {**agents[aid], "notifications": notif_cfg}, args.dry_run): aid
+                for aid in active_to_run
             }
             for fut in as_completed(futs):
                 aid = futs[fut]
@@ -955,7 +1102,7 @@ def _post_multi(cfg: dict, args, store: Store) -> None:
                     login_failures.append((aid, exc))
                     _log(f"[{aid}] Stopped (login needed): {exc}")
 
-    if len(login_failures) == len(agents_to_run):
+    if len(login_failures) == len(active_to_run):
         raise login_failures[0][1]
 
     # Legacy queue (only posts without agent_actions rows)

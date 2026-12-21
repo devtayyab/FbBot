@@ -249,6 +249,27 @@ class StoreMultiAgentTest(unittest.TestCase):
         self.assertEqual(self.store.posted_today_by_agent("agent_1"), 2)
         self.assertEqual(self.store.link_replies_today_by_agent("agent_1"), 1)
 
+    def test_notifications_dedup_own_text_and_client_reply_priority(self):
+        self.store.ensure_notification_post("pn1", "https://fb.com/groups/g/posts/pn1/", author_name="Sarah", text="Q?")
+        self.store.add_post({"post_id": "pn2", "url": "https://fb.com/g/pn2", "text": "q2"}, "https://fb.com/g", "approved")
+        cold = self.store.add_action(post_id="pn2", agent_id="agent_1", action_type="reply", content="I booked through ED Tourism and loved it!", status="approved")
+        inbound = self.store.add_action(
+            post_id="pn1", agent_id="agent_1", action_type="reply",
+            content="Glad to help! https://edturism.vercel.app/",
+            analysis={"kind": "client_reply", "client_name": "Sarah"},
+            status="approved",
+        )
+        # Inbound client reply runs BEFORE cold funnel reply
+        self.assertEqual([r["action_id"] for r in self.store.due_actions("agent_1")], [inbound, cold])
+        self.store.mark_action_executed(inbound)
+        self.assertEqual(self.store.client_replies_today_by_agent("agent_1"), 1)
+        self.assertEqual(self.store.link_replies_today_by_agent("agent_1"), 0)
+        self.assertTrue(self.store.is_own_comment_text("I booked through ED Tourism and loved it!"))
+        self.assertFalse(self.store.is_own_comment_text("What is the pickup time for safari?"))
+        self.assertFalse(self.store.has_seen_notification("k1"))
+        self.store.mark_notification_seen("k1", "pn1", "Sarah", "Hello!", "queued", action_id=inbound)
+        self.assertTrue(self.store.has_seen_notification("k1"))
+
 
 if __name__ == "__main__":
     unittest.main()

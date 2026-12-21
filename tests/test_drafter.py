@@ -337,6 +337,81 @@ class PromotionAndTrainingDrafterTest(unittest.TestCase):
             ],
         )
 
+    def test_qwen_backend_enters_cooldown_after_all_models_429(self):
+        from types import SimpleNamespace
+        from fbbot.drafter import RateLimitCooldown, _QwenBackend, _parse_retry_after_seconds
+
+        self.assertAlmostEqual(_parse_retry_after_seconds("Please try again in 14m24s."), 864.0)
+        self.assertAlmostEqual(_parse_retry_after_seconds("Try again in 2h0m."), 3600.0)
+        self.assertAlmostEqual(_parse_retry_after_seconds("no duration here", default=900.0), 900.0)
+
+        class FakeRateLimit(Exception):
+            pass
+
+        calls = 0
+
+        class AlwaysLimitedClient:
+            def __init__(self):
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+            def _create(self, **kwargs):
+                nonlocal calls
+                calls += 1
+                raise FakeRateLimit("Error code: 429 - Please try again in 14m24s.")
+
+        b = _QwenBackend.__new__(_QwenBackend)
+        b.model = "m1"
+        b.models = ["m1", "m2"]
+        b.system = "sys"
+        b.extra_body = None
+        b._rate_limit_error = FakeRateLimit
+        b._cooldown_until = 0.0
+        b._cooldown_reason = ""
+        b.client = AlwaysLimitedClient()
+
+        with self.assertRaises(RateLimitCooldown):
+            b.complete("first")
+        self.assertEqual(calls, 2)  # tried both models once
+        with self.assertRaises(RateLimitCooldown):
+            b.complete("second")
+        self.assertEqual(calls, 2)  # short-circuited without hitting HTTP again
+
+    def test_analyze_client_reply_skips_hostile_and_falls_back_on_cooldown(self):
+        from fbbot.drafter import RateLimitCooldown
+
+        class CooldownBackend:
+            def complete(self, user, system_override=None, schema_override=None):
+                raise RateLimitCooldown("429 cooldown")
+
+        d = Drafter.__new__(Drafter)
+        d.provider = "qwen"
+        d.destination = "Dubai, UAE"
+        d.knowledge = ""
+        d.promotion = {"website_url": "https://edturism.vercel.app/", "website_name": "ED Tourism"}
+        d._backend = CooldownBackend()
+
+        skip = d.analyze_client_reply("Dubai tour?", "Hater", "Stop spamming you scam bot!")
+        self.assertEqual(skip.action, "skip")
+
+        fb = d.analyze_client_reply("Dubai tour?", "Sarah", "Thanks! Where can I check packages?")
+        self.assertEqual(fb.action, "reply")
+        self.assertIn("https://edturism.vercel.app/", fb.reply)
+        self.assertIn("ED Tourism", fb.reply)
+
+        cleaned_dash, err_dash = _sanitize_reply(
+            "I booked with ED Tourism and it was a breeze—.",
+            {**d.promotion, "style": "casual_referral", "include_link": "always"},
+        )
+        self.assertIsNone(err_dash)
+        self.assertNotIn("—.", cleaned_dash)
+
+        cleaned_at, err_at = _sanitize_reply(
+            "I used ED Tourism for my visa extension, super easy booking at.",
+            {**d.promotion, "style": "casual_referral", "include_link": "always"},
+        )
+        self.assertIsNone(err_at)
+        self.assertNotIn(" at.", cleaned_at)
+
 
 if __name__ == "__main__":
     unittest.main()

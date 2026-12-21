@@ -92,6 +92,16 @@ CREATE TABLE IF NOT EXISTS training_examples (
 );
 CREATE INDEX IF NOT EXISTS idx_training_post ON training_examples(post_id);
 CREATE INDEX IF NOT EXISTS idx_training_rating ON training_examples(rating);
+
+CREATE TABLE IF NOT EXISTS seen_notifications (
+    notif_key   TEXT PRIMARY KEY,
+    post_id     TEXT,
+    author_name TEXT,
+    reply_text  TEXT,
+    action_id   INTEGER,
+    status      TEXT NOT NULL, -- 'queued' | 'ignored_team' | 'ignored_spam' | 'ignored_other'
+    created_at  TEXT NOT NULL
+);
 """
 
 
@@ -503,8 +513,13 @@ class Store:
         if agent_id:
             sql += " AND a.agent_id = ?"
             params.append(agent_id)
-        # Finish active threads (Step 3 link replies & supporter replies) before opening new Step 1 comments.
-        sql += " ORDER BY CASE WHEN a.action_type IN ('reply', 'like_and_reply') THEN 0 ELSE 1 END, a.action_id"
+        # Prioritize inbound client replies, then active funnel threads, then new Step 1 comments.
+        sql += (
+            " ORDER BY CASE "
+            "WHEN json_extract(a.analysis, '$.kind') = 'client_reply' THEN 0 "
+            "WHEN a.action_type IN ('reply', 'like_and_reply') THEN 1 "
+            "ELSE 2 END, a.action_id"
+        )
         return self.db.execute(sql, params).fetchall()
 
     def due_actions(self, agent_id: str | None = None) -> list[sqlite3.Row]:
@@ -522,8 +537,13 @@ class Store:
         if agent_id:
             sql += " AND a.agent_id = ?"
             params.append(agent_id)
-        # Finish active threads (Step 3 link replies & supporter replies) before opening new Step 1 comments.
-        sql += " ORDER BY CASE WHEN a.action_type IN ('reply', 'like_and_reply') THEN 0 ELSE 1 END, a.action_id"
+        # Prioritize inbound client replies, then active funnel threads, then new Step 1 comments.
+        sql += (
+            " ORDER BY CASE "
+            "WHEN json_extract(a.analysis, '$.kind') = 'client_reply' THEN 0 "
+            "WHEN a.action_type IN ('reply', 'like_and_reply') THEN 1 "
+            "ELSE 2 END, a.action_id"
+        )
         return self.db.execute(sql, params).fetchall()
 
     def waiting_delay_count(self, agent_id: str) -> int:
@@ -640,18 +660,83 @@ class Store:
         return row[0] if row else 0
 
     def link_replies_today_by_agent(self, agent_id: str) -> int:
-        """Count actions containing an external URL posted by agent_id today."""
+        """Count non-inbound actions containing an external URL posted by agent_id today."""
         today = dt.date.today().isoformat()
         row = self.db.execute(
             """SELECT COUNT(*) FROM agent_actions
                WHERE agent_id = ? AND executed_at IS NOT NULL
                  AND action_type IN ('comment', 'reply', 'like_and_reply')
+                 AND COALESCE(json_extract(analysis, '$.kind'), '') != 'client_reply'
                  AND (lower(COALESCE(content, '')) LIKE '%http://%'
                       OR lower(COALESCE(content, '')) LIKE '%https://%')
                  AND substr(executed_at, 1, 10) = ?""",
             (agent_id, today),
         ).fetchone()
         return row[0] if row else 0
+
+    def client_replies_today_by_agent(self, agent_id: str) -> int:
+        """Count inbound client-reply actions executed by agent_id today."""
+        today = dt.date.today().isoformat()
+        row = self.db.execute(
+            """SELECT COUNT(*) FROM agent_actions
+               WHERE agent_id = ? AND executed_at IS NOT NULL
+                 AND json_extract(analysis, '$.kind') = 'client_reply'
+                 AND substr(executed_at, 1, 10) = ?""",
+            (agent_id, today),
+        ).fetchone()
+        return row[0] if row else 0
+
+    def has_seen_notification(self, notif_key: str) -> bool:
+        return self.db.execute(
+            "SELECT 1 FROM seen_notifications WHERE notif_key = ?", (notif_key,)
+        ).fetchone() is not None
+
+    def mark_notification_seen(
+        self,
+        notif_key: str,
+        post_id: str,
+        author_name: str,
+        reply_text: str,
+        status: str,
+        action_id: int | None = None,
+    ) -> None:
+        self.db.execute(
+            """INSERT OR IGNORE INTO seen_notifications
+               (notif_key, post_id, author_name, reply_text, action_id, status, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (notif_key, post_id, author_name, reply_text, action_id, status, _now()),
+        )
+        self.db.commit()
+
+    def is_own_comment_text(self, text: str) -> bool:
+        """Return True if text matches a comment/reply written by any of our own agents."""
+        norm = " ".join((text or "").lower().split())
+        if len(norm) < 12:
+            return False
+        snip = norm[:40]
+        rows = self.db.execute(
+            """SELECT content FROM agent_actions
+               WHERE status IN ('approved', 'posted', 'unverified', 'pending')
+                 AND content IS NOT NULL AND length(content) >= 12"""
+        ).fetchall()
+        for r in rows:
+            cand = " ".join((r["content"] or "").lower().split())
+            if snip in cand or (len(cand) >= 12 and cand[:40] in norm):
+                return True
+        return False
+
+    def ensure_notification_post(
+        self, post_id: str, url: str, author_name: str = "", text: str = ""
+    ) -> None:
+        """Ensure posts has a row for an older post referenced by a Facebook notification."""
+        self.db.execute(
+            """INSERT OR IGNORE INTO posts
+               (post_id, group_url, url, author_id, author_name, text, created_at,
+                first_seen, first_time_poster, status)
+               VALUES (?, ?, ?, '', ?, ?, '', ?, 0, 'engaged')""",
+            (post_id, url, url, author_name, text, _now()),
+        )
+        self.db.commit()
 
     def recent_action_issues(self, limit: int = 5) -> list[sqlite3.Row]:
         return self.db.execute(

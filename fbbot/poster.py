@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import time
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
@@ -216,9 +217,12 @@ def _expand_comments(
     scope: Page | Locator | None = None,
     include_filter: bool = True,
     snippets: list[str] | None = None,
-    max_clicks: int = 16,
+    max_clicks: int = 10,
+    deadline: float | None = None,
 ) -> None:
     """Switch 'Most relevant' to 'All comments' and recursively expand nested reply threads inside scope."""
+    if deadline is not None and time.monotonic() >= deadline:
+        return
     target = scope if scope is not None else _get_post_scope(page)
     if include_filter:
         _switch_to_all_comments(page, target)
@@ -227,6 +231,8 @@ def _expand_comments(
     total_clicks = 0
     stuck_attempts: dict[str, int] = {}
     while total_clicks < max_clicks:
+        if deadline is not None and time.monotonic() >= deadline:
+            return
         if snippets:
             found, _ = _locate_visible_snippet(target, snippets)
             if found is not None:
@@ -236,12 +242,14 @@ def _expand_comments(
             target.get_by_role("button", name=_EXPAND_REPLIES_RE),
             target.get_by_text(_EXPAND_TEXT_RE),
         ):
+            if deadline is not None and time.monotonic() >= deadline:
+                return
             try:
                 count = min(loc.count(), 18)
             except Exception:
                 continue
             for i in range(count):
-                if total_clicks >= max_clicks:
+                if total_clicks >= max_clicks or (deadline is not None and time.monotonic() >= deadline):
                     break
                 el = loc.nth(i)
                 try:
@@ -272,12 +280,14 @@ def _find_comment_container(
     page: Page,
     target_comment_text: str,
     scope: Page | Locator | None = None,
+    time_budget_seconds: float = 45.0,
 ) -> tuple[Locator, str]:
     """Scroll and expand comment threads (including multi-level nested replies) inside the post modal."""
     target = scope if scope is not None else _get_post_scope(page)
     snippets = _comment_snippets(target_comment_text)
+    deadline = time.monotonic() + max(5.0, time_budget_seconds)
 
-    _expand_comments(page, scope=target, include_filter=True, snippets=snippets)
+    _expand_comments(page, scope=target, include_filter=True, snippets=snippets, max_clicks=10, deadline=deadline)
 
     target_el = None
     matched_snippet = snippets[0]
@@ -285,15 +295,20 @@ def _find_comment_container(
         target_el, matched_snippet = _locate_visible_snippet(target, snippets)
         if target_el is not None:
             break
+        if time.monotonic() >= deadline:
+            break
         if attempt in (1, 3, 5):
-            _expand_comments(page, scope=target, include_filter=False, snippets=snippets, max_clicks=10)
+            _expand_comments(
+                page, scope=target, include_filter=False, snippets=snippets, max_clicks=6, deadline=deadline
+            )
             target_el, matched_snippet = _locate_visible_snippet(target, snippets)
-            if target_el is not None:
+            if target_el is not None or time.monotonic() >= deadline:
                 break
         _scroll_scope(page, target, 800)
 
     if target_el is None or not target_el.is_visible():
-        raise PostError(f"Target comment '{snippets[0]}' not found on page")
+        suffix = " (expand time budget reached)" if time.monotonic() >= deadline else ""
+        raise PostError(f"Target comment '{snippets[0]}' not found on page{suffix}")
 
     try:
         target_el.scroll_into_view_if_needed(timeout=3_000)
