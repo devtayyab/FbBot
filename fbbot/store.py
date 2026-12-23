@@ -513,11 +513,19 @@ class Store:
         if agent_id:
             sql += " AND a.agent_id = ?"
             params.append(agent_id)
-        # Prioritize inbound client replies, then active funnel threads, then new Step 1 comments.
+        # Prioritize inbound client replies, then desert safari prospects, then tour/booking inquiries, then others.
+        # Match keywords against the visitor's post text only (not our reply, which contains "edtourism.com").
+        hay = "lower(COALESCE(p.text, ''))"
         sql += (
             " ORDER BY CASE "
             "WHEN json_extract(a.analysis, '$.kind') = 'client_reply' THEN 0 "
             "WHEN a.action_type IN ('reply', 'like_and_reply') THEN 1 "
+            "ELSE 2 END, "
+            f"CASE WHEN {hay} GLOB '*safari*' OR {hay} GLOB '*dune*' OR {hay} GLOB '*quad*' "
+            f"OR {hay} GLOB '*buggy*' OR {hay} GLOB '*camel*' OR {hay} GLOB '*bbq*' THEN 0 "
+            f"WHEN {hay} GLOB '*package*' OR {hay} GLOB '*book*' OR {hay} GLOB '*tour*' "
+            f"OR {hay} GLOB '*ticket*' OR {hay} GLOB '*agency*' OR {hay} GLOB '*recommend*' "
+            f"OR {hay} GLOB '*itinerary*' OR {hay} GLOB '*price*' THEN 1 "
             "ELSE 2 END, a.action_id"
         )
         return self.db.execute(sql, params).fetchall()
@@ -537,11 +545,19 @@ class Store:
         if agent_id:
             sql += " AND a.agent_id = ?"
             params.append(agent_id)
-        # Prioritize inbound client replies, then active funnel threads, then new Step 1 comments.
+        # Prioritize inbound client replies, then desert safari prospects, then tour/booking inquiries, then others.
+        # Match keywords against the visitor's post text only (not our reply, which contains "edtourism.com").
+        hay = "lower(COALESCE(p.text, ''))"
         sql += (
             " ORDER BY CASE "
             "WHEN json_extract(a.analysis, '$.kind') = 'client_reply' THEN 0 "
             "WHEN a.action_type IN ('reply', 'like_and_reply') THEN 1 "
+            "ELSE 2 END, "
+            f"CASE WHEN {hay} GLOB '*safari*' OR {hay} GLOB '*dune*' OR {hay} GLOB '*quad*' "
+            f"OR {hay} GLOB '*buggy*' OR {hay} GLOB '*camel*' OR {hay} GLOB '*bbq*' THEN 0 "
+            f"WHEN {hay} GLOB '*package*' OR {hay} GLOB '*book*' OR {hay} GLOB '*tour*' "
+            f"OR {hay} GLOB '*ticket*' OR {hay} GLOB '*agency*' OR {hay} GLOB '*recommend*' "
+            f"OR {hay} GLOB '*itinerary*' OR {hay} GLOB '*price*' THEN 1 "
             "ELSE 2 END, a.action_id"
         )
         return self.db.execute(sql, params).fetchall()

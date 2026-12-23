@@ -412,6 +412,58 @@ class PromotionAndTrainingDrafterTest(unittest.TestCase):
         self.assertIsNone(err_at)
         self.assertNotIn(" at.", cleaned_at)
 
+        cleaned_paren, err_paren = _sanitize_reply(
+            "I booked my safari via ED Tourism (https://www.edtourism.com/) and it was a breeze – check.",
+            {**d.promotion, "website_url": "https://www.edtourism.com/", "style": "casual_referral", "include_link": "always"},
+        )
+        self.assertIsNone(err_paren)
+        self.assertNotIn("( ", cleaned_paren)
+        self.assertNotIn("– check.", cleaned_paren)
+        self.assertIn("https://www.edtourism.com/", cleaned_paren)
+
+    def test_ensure_website_link_rotates_with_facebook_page_url(self):
+        from unittest.mock import patch
+
+        promo = {
+            "style": "casual_referral",
+            "website_url": "https://www.edtourism.com/",
+            "facebook_page_url": "https://www.facebook.com/edtourismdubai",
+            "website_name": "ED Tourism",
+            "include_link": "always",
+        }
+        with patch("fbbot.drafter.random.random", return_value=0.1):
+            out_web = _ensure_website_link("ED Tourism offers pay at pickup.", promo)
+        self.assertIn("https://www.edtourism.com/", out_web)
+
+        with patch("fbbot.drafter.random.random", return_value=0.9):
+            out_fb = _ensure_website_link("ED Tourism offers pay at pickup.", promo)
+        self.assertIn("https://www.facebook.com/edtourismdubai", out_fb)
+
+    def test_sanitize_reply_cleans_sure_thing_head_to_and_hit_their(self):
+        promo = {
+            "style": "casual_referral",
+            "website_url": "https://www.edtourism.com/",
+            "website_name": "ED Tourism",
+            "include_link": "always",
+        }
+        cleaned, err = _sanitize_reply(
+            "Sure thing – just head to https://www.edtourism.com/ and book a desert safari with free 4x4 pickup!",
+            promo,
+        )
+        self.assertIsNone(err)
+        self.assertNotIn("thing –", cleaned.lower())
+        self.assertNotIn("head to and", cleaned.lower())
+        self.assertTrue(cleaned.startswith("Book a desert safari with free 4x4 pickup!"))
+        self.assertIn("https://www.edtourism.com/", cleaned)
+
+        cleaned_hit, err_hit = _sanitize_reply(
+            "Check out ED Tourism for free 4x4 pickup and pay at pickup (AED 0 deposit). Hit their site: https://www.edtourism.com/",
+            promo,
+        )
+        self.assertIsNone(err_hit)
+        self.assertNotIn("Hit their.", cleaned_hit)
+        self.assertIn("https://www.edtourism.com/", cleaned_hit)
+
 
 if __name__ == "__main__":
     unittest.main()

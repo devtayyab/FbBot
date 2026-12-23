@@ -27,6 +27,14 @@ Edit or add your own recommendations/business info below.
 - Dress modestly in malls, government areas, and Old Dubai; swimwear is fine at beaches and pools.
 - Tap water is generally treated, though most visitors prefer bottled water.
 
+## About ED Tourism (https://www.edtourism.com/)
+- Official website: https://www.edtourism.com/
+- Official Facebook Page: https://www.facebook.com/edtourismdubai
+- Specialty: Dubai Desert Safari (Al Lahbab Red Dunes), Quad & Buggy rides, BBQ dinner & Bedouin camp shows.
+- Key selling points (safe to mention naturally): Pay at Pickup (AED 0 advance deposit), free 4×4 Land Cruiser hotel pickup & drop-off in Dubai & Sharjah, 24h free cancellation, 100% Halal Veg & Non-Veg BBQ buffet, 3 live shows (Belly Dance, Tanoura & Fire), 4.9/5 rating from 150+ guests.
+- Verified current online safari offers: Budget Friendly Safari (6h) AED 159/person; Standard Evening Safari (6–7h, adds Arabic coffee, dates, henna, dress photos & unlimited soft drinks/tea/water) AED 180/person; Evening Safari + VIP Table (min 2 guests) AED 330/person.
+- Do NOT claim ED Tourism sells Nol cards, UAE visas/immigration extensions, flights, mall tickets, bus passes, or hotel bookings.
+
 ## Things we never say
 - Never give UAE visa, immigration, or legal advice; direct people to official UAE government/ICP/GDRFA portals.
 - Never quote unverified prices or tour rates that are not written in these notes.

@@ -270,6 +270,15 @@ class StoreMultiAgentTest(unittest.TestCase):
         self.store.mark_notification_seen("k1", "pn1", "Sarah", "Hello!", "queued", action_id=inbound)
         self.assertTrue(self.store.has_seen_notification("k1"))
 
+    def test_due_actions_ranks_safari_leads_before_generic_posts(self):
+        self.store.add_post({"post_id": "gen1", "url": "https://fb.com/g/gen1", "text": "Best coffee shop in Dubai mall?"}, "https://fb.com/g", "approved")
+        self.store.add_post({"post_id": "pkg1", "url": "https://fb.com/g/pkg1", "text": "Looking for a reliable Dubai tour package recommendation"}, "https://fb.com/g", "approved")
+        self.store.add_post({"post_id": "saf1", "url": "https://fb.com/g/saf1", "text": "Any good evening desert safari recommendations?"}, "https://fb.com/g", "approved")
+        generic = self.store.add_action(post_id="gen1", agent_id="agent_1", action_type="reply", content="Check https://www.edtourism.com/", status="approved")
+        pkg = self.store.add_action(post_id="pkg1", agent_id="agent_1", action_type="reply", content="Try https://www.edtourism.com/", status="approved")
+        safari = self.store.add_action(post_id="saf1", agent_id="agent_1", action_type="reply", content="Try ED Tourism https://www.edtourism.com/", status="approved")
+        self.assertEqual([r["action_id"] for r in self.store.due_actions("agent_1")], [safari, pkg, generic])
+
 
 if __name__ == "__main__":
     unittest.main()
