@@ -533,7 +533,7 @@ class Store:
     def due_actions(self, agent_id: str | None = None) -> list[sqlite3.Row]:
         """Approved actions whose parent comment (if any) is posted AND scheduled time has arrived."""
         now = _now()
-        sql = """SELECT a.*, p.url, p.text AS post_text, p.author_name AS post_author,
+        sql = """SELECT a.*, p.url, p.group_url, p.text AS post_text, p.author_name AS post_author,
                         COALESCE(t.content, a.target_comment_text) AS live_target_comment
                  FROM agent_actions a
                  JOIN posts p ON a.post_id = p.post_id
@@ -608,18 +608,33 @@ class Store:
             "UPDATE agent_actions SET status = ?, error = ? WHERE action_id = ?",
             (status, error, action_id),
         )
-        if row and row["action_type"] == "comment" and status in ("skipped", "failed"):
-            # Cancel dependent pending/approved child actions if the parent comment didn't go out.
-            self.db.execute(
-                """UPDATE agent_actions
-                   SET status = 'skipped', error = ?
-                   WHERE target_action_id = ? AND status IN ('pending', 'approved')""",
-                (f"parent comment {status}", action_id),
+        if status in ("skipped", "failed", "pending_approval"):
+            # Cancel dependent pending/approved descendant actions across multi-step funnel chains.
+            reason = (
+                "parent awaiting admin approval"
+                if status == "pending_approval"
+                else f"parent action {status}"
             )
-            if status == "skipped":
+            queue = [action_id]
+            while queue:
+                pid = queue.pop(0)
+                children = self.db.execute(
+                    """SELECT action_id FROM agent_actions
+                       WHERE target_action_id = ? AND status IN ('pending', 'approved')""",
+                    (pid,),
+                ).fetchall()
+                for child in children:
+                    cid = child["action_id"]
+                    self.db.execute(
+                        "UPDATE agent_actions SET status = 'skipped', error = ? WHERE action_id = ?",
+                        (reason, cid),
+                    )
+                    queue.append(cid)
+        if row and row["action_type"] == "comment" and status in ("skipped", "failed", "pending_approval"):
+            if status in ("skipped", "pending_approval"):
                 self.db.execute(
-                    "UPDATE posts SET status = 'skipped' WHERE post_id = ? AND status IN ('pending', 'approved')",
-                    (row["post_id"],),
+                    "UPDATE posts SET status = 'skipped', error = COALESCE(?, error) WHERE post_id = ? AND status IN ('pending', 'approved')",
+                    (error, row["post_id"]),
                 )
             elif status == "failed":
                 self.db.execute(
@@ -627,6 +642,19 @@ class Store:
                     (error, row["post_id"]),
                 )
         self.db.commit()
+
+    def mark_action_pending_approval(self, action_id: int, error: str) -> None:
+        """Record a submitted comment/reply held by group admins ('Pending').
+
+        Sets executed_at so it still counts against daily & per-group caps, while skipping
+        dependent teammate replies that cannot find an invisible comment.
+        """
+        now_iso = _now()
+        self.db.execute(
+            "UPDATE agent_actions SET executed_at = ? WHERE action_id = ?",
+            (now_iso, action_id),
+        )
+        self.set_action_status(action_id, "pending_approval", error=error)
 
     def mark_action_executed(self, action_id: int, unverified_error: str | None = None) -> None:
         now_dt = dt.datetime.now()
@@ -672,6 +700,23 @@ class Store:
                  AND action_type IN ('comment', 'reply', 'like_and_reply', 'like')
                  AND substr(executed_at, 1, 10) = ?""",
             (agent_id, today),
+        ).fetchone()
+        return row[0] if row else 0
+
+    def posted_today_by_agent_in_group(self, agent_id: str, group_url: str) -> int:
+        """Count top-level comments submitted today by agent_id in a specific group."""
+        norm = (group_url or "").strip().rstrip("/")
+        if not norm:
+            return 0
+        today = dt.date.today().isoformat()
+        row = self.db.execute(
+            """SELECT COUNT(*) FROM agent_actions a
+               JOIN posts p ON a.post_id = p.post_id
+               WHERE a.agent_id = ? AND a.executed_at IS NOT NULL
+                 AND a.action_type = 'comment'
+                 AND substr(a.executed_at, 1, 10) = ?
+                 AND rtrim(COALESCE(p.group_url, ''), '/') = ?""",
+            (agent_id, today, norm),
         ).fetchone()
         return row[0] if row else 0
 

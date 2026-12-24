@@ -834,6 +834,7 @@ def _post_agent_worker(agent_id: str, agent_cfg: dict, dry_run: bool) -> tuple[i
     """Execute all due actions for a single agent inside its own browser & DB session."""
     from .poster import (
         PostError,
+        PostPending,
         PostUnverified,
         like_and_reply_comment,
         like_comment,
@@ -864,8 +865,11 @@ def _post_agent_worker(agent_id: str, agent_cfg: dict, dry_run: bool) -> tuple[i
         if max_client is not None:
             client_left = max(0, int(max_client) - store.client_replies_today_by_agent(agent_id))
 
+        max_per_group = pc.get("max_per_group_per_day")
+        group_counts: dict[str, int] = {}
         filtered_due = []
         skipped_for_link_cap = 0
+        skipped_for_group_cap = 0
         for act in due:
             is_client_reply = False
             raw_analysis = act["analysis"] if "analysis" in act.keys() else None
@@ -880,6 +884,14 @@ def _post_agent_worker(agent_id: str, agent_cfg: dict, dry_run: bool) -> tuple[i
                         continue
                     client_left -= 1
             else:
+                grp_url = (act["group_url"] if "group_url" in act.keys() else "") or ""
+                norm_grp = grp_url.strip().rstrip("/")
+                if act["action_type"] == "comment" and max_per_group is not None and norm_grp:
+                    if norm_grp not in group_counts:
+                        group_counts[norm_grp] = store.posted_today_by_agent_in_group(agent_id, norm_grp)
+                    if group_counts[norm_grp] >= int(max_per_group):
+                        skipped_for_group_cap += 1
+                        continue
                 txt_low = (act["content"] or "").lower()
                 has_link = "http://" in txt_low or "https://" in txt_low
                 if has_link and links_left is not None:
@@ -887,10 +899,14 @@ def _post_agent_worker(agent_id: str, agent_cfg: dict, dry_run: bool) -> tuple[i
                         skipped_for_link_cap += 1
                         continue
                     links_left -= 1
+                if act["action_type"] == "comment" and max_per_group is not None and norm_grp:
+                    group_counts[norm_grp] += 1
             filtered_due.append(act)
             if len(filtered_due) >= min(pc["max_per_run"], room_today):
                 break
 
+        if skipped_for_group_cap:
+            _log(f"[{agent_id}] Per-group daily cap ({max_per_group}) reached; holding {skipped_for_group_cap} comment(s) until tomorrow.")
         if skipped_for_link_cap:
             _log(f"[{agent_id}] Link reply daily cap ({max_links}) reached; holding {skipped_for_link_cap} link reply(s) until tomorrow.")
         batch = filtered_due
@@ -954,6 +970,10 @@ def _post_agent_worker(agent_id: str, agent_cfg: dict, dry_run: bool) -> tuple[i
                                 overwrite_human=False,
                             )
                         _log(f"  [{agent_id}] Success")
+                except PostPending as exc:
+                    if not dry_run:
+                        store.mark_action_pending_approval(act["action_id"], str(exc))
+                    _log(f"  [{agent_id}] Pending admin approval: {exc}")
                 except PostUnverified as exc:
                     if not dry_run:
                         store.mark_action_executed(act["action_id"], unverified_error=str(exc))

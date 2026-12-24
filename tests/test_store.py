@@ -279,6 +279,24 @@ class StoreMultiAgentTest(unittest.TestCase):
         safari = self.store.add_action(post_id="saf1", agent_id="agent_1", action_type="reply", content="Try ED Tourism https://www.edtourism.com/", status="approved")
         self.assertEqual([r["action_id"] for r in self.store.due_actions("agent_1")], [safari, pkg, generic])
 
+    def test_pending_approval_and_multi_step_cascade_and_group_cap(self):
+        self.store.add_post({"post_id": "pg1", "url": "https://fb.com/groups/g1/posts/pg1", "text": "Safari?"}, "https://fb.com/groups/g1/", "approved")
+        a1 = self.store.add_action(post_id="pg1", agent_id="agent_1", action_type="comment", content="ED Tourism!", status="approved")
+        a2 = self.store.add_action(post_id="pg1", agent_id="agent_2", action_type="like_and_reply", target_action_id=a1, content="Site?", status="approved")
+        a3 = self.store.add_action(post_id="pg1", agent_id="agent_1", action_type="reply", target_action_id=a2, content="https://www.edtourism.com/", status="approved")
+        a4 = self.store.add_action(post_id="pg1", agent_id="agent_3", action_type="like_and_reply", target_action_id=a3, content="Great!", status="approved")
+
+        self.store.mark_action_pending_approval(a1, "Comment submitted, awaiting group admin approval (Pending)")
+        # Counts against daily & per-group cap, yet descendants are skipped cleanly.
+        self.assertEqual(self.store.posted_today_by_agent("agent_1"), 1)
+        self.assertEqual(self.store.posted_today_by_agent_in_group("agent_1", "https://fb.com/groups/g1"), 1)
+        self.assertEqual(self.store.posted_today_by_agent_in_group("agent_1", "https://fb.com/groups/g2/"), 0)
+        acts = {r["action_id"]: r["status"] for r in self.store.get_post_actions("pg1")}
+        self.assertEqual(acts[a1], "pending_approval")
+        self.assertEqual(acts[a2], "skipped")
+        self.assertEqual(acts[a3], "skipped")
+        self.assertEqual(acts[a4], "skipped")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -131,6 +131,18 @@ class PosterHelperTests(unittest.TestCase):
         _expand_comments(page, scope=page, include_filter=True, deadline=time.monotonic() - 1.0)
         self.assertEqual(filter_btn.clicked, [])
 
+    def test_content_unavailable_and_pending_badge_helpers(self):
+        from fbbot.poster import _CONTENT_UNAVAILABLE_RE, _PENDING_BADGE_RE
+
+        self.assertRegex("This content isn't available right now", _CONTENT_UNAVAILABLE_RE)
+        self.assertRegex("This content isn’t available right now", _CONTENT_UNAVAILABLE_RE)
+        self.assertNotRegex("Marina, Downtown, or Jumeirah?", _CONTENT_UNAVAILABLE_RE)
+
+        self.assertRegex("BBQ and live shows. Pending Learn more", _PENDING_BADGE_RE)
+        self.assertRegex("Your comment is pending approval", _PENDING_BADGE_RE)
+        self.assertRegex("Awaiting admin approval", _PENDING_BADGE_RE)
+        self.assertNotRegex("Try evening desert safari with free 4x4 pickup!", _PENDING_BADGE_RE)
+
 
 if __name__ == "__main__":
     unittest.main()

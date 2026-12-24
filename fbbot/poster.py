@@ -40,6 +40,50 @@ class PostUnverified(PostError):
     """Enter was pressed and the box cleared, but the comment is not visible; it may be live."""
 
 
+class PostPending(PostError):
+    """Comment/reply was submitted, but Facebook placed it in admin 'Pending' approval."""
+
+
+_CONTENT_UNAVAILABLE_RE = re.compile(
+    r"this content isn['\u2019]t available right now|this page isn['\u2019]t available",
+    re.I,
+)
+_PENDING_BADGE_RE = re.compile(
+    r"(?:\bpending\b\s*[·•\-\s]*learn more|\bawaiting\s+(?:admin\s+)?approval\b|\bpending\s+approval\b)",
+    re.I,
+)
+
+
+def _is_content_unavailable(page: Page) -> bool:
+    try:
+        txt = page.locator("body").inner_text() or ""
+        return bool(_CONTENT_UNAVAILABLE_RE.search(txt))
+    except Exception:
+        return False
+
+
+def _is_comment_pending_approval(page: Page, snippet: str) -> bool:
+    if not snippet:
+        return False
+    try:
+        matches = page.get_by_text(snippet, exact=False)
+        for i in range(min(matches.count(), 5)):
+            el = matches.nth(i)
+            container = el.locator("xpath=./ancestor-or-self::div[@role='article'][1]")
+            target = container if container.count() else el.locator("xpath=./ancestor::div[2]")
+            txt = (target.inner_text() or "") if target.count() else ""
+            if _PENDING_BADGE_RE.search(txt):
+                return True
+            parent = target.locator("xpath=..") if target.count() else None
+            if parent and parent.count():
+                ptxt = parent.inner_text() or ""
+                if len(ptxt) <= len(txt) + 120 and _PENDING_BADGE_RE.search(ptxt):
+                    return True
+    except Exception:
+        return False
+    return False
+
+
 def _label(box: Locator) -> str:
     return " ".join(
         filter(None, [box.get_attribute("aria-label"), box.get_attribute("aria-placeholder")])
@@ -398,6 +442,8 @@ def _submit_reply(page: Page, box: Locator, reply_text: str) -> None:
     snippet = reply_text.strip()[:40]
     if snippet and not page.get_by_text(snippet, exact=False).count():
         raise PostUnverified("Reply submitted, but not visible on the page; check the post by hand")
+    if _is_comment_pending_approval(page, snippet):
+        raise PostPending("Reply submitted, awaiting group admin approval (Pending)")
 
 
 @contextmanager
@@ -407,6 +453,8 @@ def _open_post_page(ctx: BrowserContext, url: str, agent_id: str | None = None):
         page.goto(url, wait_until="domcontentloaded", timeout=60_000)
         page.wait_for_timeout(5_000)
         ensure_logged_in(page, agent_id=agent_id)
+        if _is_content_unavailable(page):
+            raise PostError("Content or group is unavailable (removed or restricted)")
         yield page
     finally:
         page.close()
@@ -454,6 +502,8 @@ def post_comment(
         snippet = text[:40]
         if not page.get_by_text(snippet, exact=False).count():
             raise PostUnverified("submitted, but the comment is not visible on the page; check the post by hand")
+        if _is_comment_pending_approval(page, snippet):
+            raise PostPending("Comment submitted, awaiting group admin approval (Pending)")
 
 
 def like_comment(
